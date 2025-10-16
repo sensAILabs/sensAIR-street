@@ -1,0 +1,15 @@
+# config.yaml (embedded default)
+dhtPinName: "GPIO4"
+dhtRetry: 10
+dhtSensorType: ""
+
+sdsPinName: "/dev/ttyS0"
+gpsPortName: "/dev/ttyACM0"
+gpsPortNameAlt: "/dev/ttyACM1"
+
+
+sendRateSecond: 5
+publicIPHTTPTimeoutSecond: 2
+
+googleFormID: "1FAIpQLScv6p6svPoaSMJtcF9WYaXByV1nGcVfhE6sd23P-HaDmuMXkw"
+payloadEntry: "entry.2022974183"

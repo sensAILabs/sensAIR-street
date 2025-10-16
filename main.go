@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	_ "embed"
 	"net/url"
 
 	"encoding/json"
@@ -25,63 +26,101 @@ import (
 	nmea "github.com/adrianmo/go-nmea"
 	sds "github.com/elipavlov/sds011"
 	serial "go.bug.st/serial"
+	"gopkg.in/yaml.v3"
 )
 
 /* ---------- Configs (added public IP timeout) ---------- */
 
-type Configs struct {
-	DhtPinName    string
-	dhtRetry      int
-	dhtSensorType string
+var CNF fileConfig
 
-	SDSPinName     string // e.g., "/dev/ttyS0" (Pi UART) or "/dev/ttyUSB0" (USB dongle)
-	GPSPortName    string // e.g., "/dev/ttyACM0" (USB-CDC from NEO-6M)
-	SendRateSecond int
-
-	PublicIPHTTPTimeoutSecond int // network timeout for public IP lookup
-
-	SpreadsheetID string // e.g., "1aBcD...xyz" from the sheet URL
-	SheetTab      string
-
-	GoogleFormID string // from the live "viewform" URL
-	PayloadEntry string
-}
-
-var CNF = Configs{
-	DhtPinName:                "GPIO4",
-	dhtRetry:                  11,
-	dhtSensorType:             "", // "" = DHT22/AM2302, "dht11" = DHT11
-	SDSPinName:                "/dev/ttyS0",
-	GPSPortName:               "/dev/ttyACM0",
-	SendRateSecond:            5, // emit once every 5 seconds
-	PublicIPHTTPTimeoutSecond: 2,
-
-	GoogleFormID: "1FAIpQLScv6p6svPoaSMJtcF9WYaXByV1nGcVfhE6sd23P-HaDmuMXkw",
-	PayloadEntry: "entry.2022974183",
+// Use an exported mirror for YAML decoding.
+type fileConfig struct {
+	DhtPinName                string `yaml:"dhtPinName"`
+	DhtRetry                  int    `yaml:"dhtRetry"`
+	DhtSensorType             string `yaml:"dhtSensorType"`
+	SDSPinName                string `yaml:"sdsPinName"`
+	GPSPortName               string `yaml:"gpsPortName"`
+	GPSPortNameAlt            string `yaml:"gpsPortNameAlt"`
+	SendRateSecond            int    `yaml:"sendRateSecond"`
+	PublicIPHTTPTimeoutSecond int    `yaml:"publicIPHTTPTimeoutSecond"`
+	SpreadsheetID             string `yaml:"spreadsheetID"`
+	SheetTab                  string `yaml:"sheetTab"`
+	GoogleFormID              string `yaml:"googleFormID"`
+	PayloadEntry              string `yaml:"payloadEntry"`
 }
 
 /* ---------- main: now gathers SYS + NET too ---------- */
 
-func main() {
-	// Init DHT
-	dhtReader, err := GetTemperatureHumidityReader()
-	if err != nil {
-		log.Fatalf("error initializing DHT: %v", err)
+var dhtReaderConst func(ctx context.Context) (HumidityTemperature, error)
+
+func getDhtReader() func(ctx context.Context) (HumidityTemperature, error) {
+	if dhtReaderConst != nil {
+		return dhtReaderConst
 	}
+	dhtReader2, err := GetTemperatureHumidityReader()
+	if err != nil {
+		dhtReaderConst = nil
+		log.Printf("error initializing DHT: %v", err)
+
+		return func(ctx context.Context) (HumidityTemperature, error) {
+			return HumidityTemperature{}, err
+		}
+	}
+	dhtReaderConst = dhtReader2
+	return dhtReaderConst
+}
+
+var GPSReaderConst func(ctx context.Context) (GPSFix, error)
+
+func getGPSReader() func(ctx context.Context) (GPSFix, error) {
+	if GPSReaderConst != nil {
+		return GPSReaderConst
+	}
+	gps, _, err := GetGPSReader()
+	if err != nil {
+		dhtReaderConst = nil
+		log.Printf("error initializing GPS: %v", err)
+		return func(ctx context.Context) (GPSFix, error) {
+			return GPSFix{}, err
+		}
+	}
+	GPSReaderConst = gps
+	return GPSReaderConst
+}
+
+func main() {
+
+	yamlFile, err := os.ReadFile("config.yaml") // Or ioutil.ReadFile("config.yaml")
+	if err != nil {
+		log.Fatalf("Error finding YAML: %v\n", err)
+	}
+	err = yaml.Unmarshal(yamlFile, &CNF)
+	if err != nil {
+		log.Fatalf("Error unmarshaling YAML: %v\n", err)
+	}
+	// todo:  add default config
+
+	log.Printf("CNF: %+v", CNF)
+	actLED, pwrLED := ledPaths()
+
+	// if you want the red LED when possible, try it first and fall back to ACT
+	target := pwrLED
+	if target == "" {
+		target = actLED
+	}
+	blinkOnce(target)
+	// Init DHT
 
 	// Init SDS011 (elipavlov)
 	pmReader, closePM, err := GetPMReader()
 	if err != nil {
-		log.Fatalf("error initializing SDS011: %v", err)
+		log.Printf("error initializing SDS011: %v", err)
 	}
 	defer closePM()
 
 	// Init GPS (NEO-6M on /dev/ttyACM0)
-	gpsReader, closeGPS, err := GetGPSReader()
-	if err != nil {
-		log.Fatalf("error initializing GPS: %v", err)
-	}
-	defer closeGPS()
+
+	//defer closeGPS()
 
 	// Init System/Net snapshot reader
 	sysReader := GetSystemSnapshotReader()
@@ -118,9 +157,9 @@ func main() {
 
 			go func() {
 				defer wg.Done()
-				if dhtReader != nil {
-					dhtVal, dhtErr = dhtReader(ctx)
-				}
+
+				dhtVal, dhtErr = getDhtReader()(ctx)
+
 			}()
 
 			go func() {
@@ -132,9 +171,9 @@ func main() {
 
 			go func() {
 				defer wg.Done()
-				if gpsReader != nil {
-					gpsVal, gpsErr = gpsReader(ctx)
-				}
+
+				gpsVal, gpsErr = getGPSReader()(ctx)
+
 			}()
 
 			go func() {
@@ -222,6 +261,12 @@ func main() {
 			cancel()
 			if err != nil {
 				log.Printf("form submit error: %v", err)
+			} else {
+
+				// only blink if the POST worked
+
+				blinkOnce(target)
+
 			}
 		}
 	}
@@ -238,7 +283,7 @@ func GetTemperatureHumidityReader() (func(ctx context.Context) (HumidityTemperat
 	if err := dht.HostInit(); err != nil {
 		return nil, err
 	}
-	sensor, err := dht.NewDHT(CNF.DhtPinName, dht.Celsius, CNF.dhtSensorType)
+	sensor, err := dht.NewDHT(CNF.DhtPinName, dht.Celsius, CNF.DhtSensorType)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +293,7 @@ func GetTemperatureHumidityReader() (func(ctx context.Context) (HumidityTemperat
 			return HumidityTemperature{}, ctx.Err()
 		default:
 		}
-		h, t, err := sensor.ReadRetry(CNF.dhtRetry)
+		h, t, err := sensor.ReadRetry(CNF.DhtRetry)
 		if err != nil {
 			return HumidityTemperature{}, err
 		}
@@ -318,7 +363,10 @@ func GetGPSReader() (
 	mode := &serial.Mode{BaudRate: 9600}
 	port, err := serial.Open(CNF.GPSPortName, mode)
 	if err != nil {
-		return nil, func() {}, err
+		port, err = serial.Open(CNF.GPSPortNameAlt, mode)
+		if err != nil {
+			return nil, func() {}, err
+		}
 	}
 	br := bufio.NewReader(port)
 
@@ -805,4 +853,74 @@ func SubmitToGoogleFormJSONOnly(ctx context.Context, jsonStr string) error {
 		return fmt.Errorf("form submit status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
+}
+
+// --- LED helpers (put near your other helpers) ---
+
+// find an LED directory that exists on this model
+func ledPaths() (act, pwr string) {
+	candidatesAct := []string{"/sys/class/leds/ACT", "/sys/class/leds/led0", "/sys/class/leds/actpwr"} // last is rare
+	for _, p := range candidatesAct {
+		if _, err := os.Stat(p); err == nil {
+			act = p
+			break
+		}
+	}
+	candidatesPwr := []string{"/sys/class/leds/PWR", "/sys/class/leds/led1"}
+	for _, p := range candidatesPwr {
+		if _, err := os.Stat(p); err == nil {
+			pwr = p
+			break
+		}
+	}
+	return
+}
+
+func ledSetTrigger(ledDir, trig string) error {
+	return os.WriteFile(ledDir+"/trigger", []byte(trig), 0o644)
+}
+func ledSetBrightness(ledDir string, on bool) error {
+	if ledDir == "" {
+		return nil
+	}
+	b := byte('0')
+	if on {
+		b = '1'
+	}
+	return os.WriteFile(ledDir+"/brightness", []byte{b}, 0o644)
+}
+
+// Blink once, ~100 ms
+func blinkOnce(ledDir string) {
+	if ledDir == "" {
+		return
+	}
+	log.Println("blinking ledDir:", ledDir)
+	// put LED under manual control; try 'none' first, some models prefer 'gpio'
+	err := ledSetTrigger(ledDir, "none")
+	if err != nil {
+		log.Println("error on blinking once, ledSetTrigger:", err)
+	}
+	if err := ledSetBrightness(ledDir, true); err == nil {
+		time.Sleep(500 * time.Millisecond)
+		err = ledSetBrightness(ledDir, false)
+		if err != nil {
+			log.Println("error on blinking once, ledSetBrightness:", err)
+		}
+	} else {
+		// fallback if 'none' fails on this model
+		err = ledSetTrigger(ledDir, "gpio")
+		if err != nil {
+			log.Println("error on blinking once, ledSetTrigger, gpio:", err)
+		}
+		err = ledSetBrightness(ledDir, true)
+		if err != nil {
+			log.Println("error on blinking once, ledSetBrightness, true:", err)
+		}
+		time.Sleep(500 * time.Millisecond)
+		err = ledSetBrightness(ledDir, false)
+		if err != nil {
+			log.Println("error on blinking once, ledSetBrightness, false:", err)
+		}
+	}
 }
