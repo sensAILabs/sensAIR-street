@@ -3,9 +3,12 @@ dhtPinName: "GPIO4"
 dhtRetry: 10
 dhtSensorType: ""
 
-sdsPinName: "/dev/ttyS0"
+PMPinName: "/dev/ttyS0"
 gpsPortName: "/dev/ttyACM0"
 gpsPortNameAlt: "/dev/ttyACM1"
+
+apiIngestURL: "http://sensors-api:8080/ingest"
+
 
 
 sendRateSecond: 5

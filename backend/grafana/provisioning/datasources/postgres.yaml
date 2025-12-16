@@ -1,0 +1,16 @@
+apiVersion: 1
+
+datasources:
+  - name: Sensors Postgres
+    type: postgres
+    access: proxy
+    url: postgres:5432
+    user: sensors_app
+    secureJsonData:
+      password: sensors_app_pw
+    jsonData:
+      database: sensors
+      sslmode: "disable"
+      postgresVersion: 1600
+      timescaledb: false
+    isDefault: true

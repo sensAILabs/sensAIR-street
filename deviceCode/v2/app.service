@@ -1,0 +1,22 @@
+[Unit]
+Description=Env & Pi Telemetry (Go)
+
+
+[Service]
+Type=simple
+User=aryansadeghi
+Group=aryansadeghi
+# Access to serial like /dev/ttyS0 /dev/ttyACM1 usually requires "dialout"
+# (make sure the user is in that group: sudo usermod -aG dialout aryansadeghi)
+WorkingDirectory=/home/aryansadeghi/goCode
+ExecStart=/bin/bash -lc '/home/aryansadeghi/goCode/main >> /home/aryansadeghi/goCode/log.log 2>&1'
+Restart=on-failure
+RestartSec=3s
+
+# Optional: small envs without separate file
+# Environment=GO_ENV=prod
+
+# Log to journald by default (stdout/stderr are captured)
+
+[Install]
+WantedBy=multi-user.target
