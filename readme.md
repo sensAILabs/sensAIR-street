@@ -68,6 +68,7 @@ and then include its output in the assembled JSON record.
 Use V1 if you want the simplest “works now” pipeline using Google Sheets.
 
 ### Configuration
+Its already configed, so dont touch it unless you really know what you want to do.
 Edit:
 - `deviceCode/V1/config.yaml`
 
