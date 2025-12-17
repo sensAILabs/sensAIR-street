@@ -1,18 +1,46 @@
 # Sensor Logger (Raspberry Pi → Backend → Grafana)
 
-This project collects environmental + GPS + device health metrics on a Raspberry Pi and ships them to either:
+This project turns a Raspberry Pi into a small “data logger” that reads sensors + device health metrics on a schedule and then sends the data to either:
+
 - **DeviceCode V1 (stable):** Google Sheet (via Google Form submission)
-- **DeviceCode V2:** Self-hosted backend (REST API → Postgres → Grafana)
+- **DeviceCode V2:** Your own backend (REST API → Postgres → Grafana)
+
+It’s designed so you can start with V1 quickly, then move to V2 when you want a proper database + dashboards.
+
+---
+## Overview
+
+![Overview](./diagram.png)
+
 
 ---
 
-## Architecture
+## How the whole system works (the “flow”)
+
+### What happens on the Raspberry Pi (both V1 and V2)
+Every `sendRateSecond` seconds the app:
+1. Reads sensors **concurrently** (so one slow sensor doesn’t block others).
+2. Reads “device health” (CPU usage/temp, memory, uptime, local/public IP, etc.).
+3. Builds **one JSON record** (one “log line”) that contains all readings for that moment.
+4. Sends that JSON somewhere (V1 → Google, V2 → Backend).
+
+### Where the data goes
 
 **V1 (stable)**
-Raspberry Pi → (POST) Google Form → Google Sheet
+```
+
+Raspberry Pi → HTTP POST → Google Form → Google Sheet
+
+```
 
 **V2 (backend)**
-Raspberry Pi → (POST JSON) Backend API (`/ingest`) → Postgres (`jsonb`) → Grafana dashboards
+```
+
+Raspberry Pi → HTTP POST JSON → Backend API (/ingest) → Postgres (jsonb) → Grafana dashboards
+
+```
+
+In V2, the backend stores the raw JSON payload in Postgres (as `jsonb`) so you can query and visualize it later in Grafana.
 
 ---
 
@@ -24,162 +52,197 @@ Raspberry Pi → (POST JSON) Backend API (`/ingest`) → Postgres (`jsonb`) → 
 ├─ deviceCode/
 │  ├─ V1/
 │  │  ├─ config.yaml
-│  │  └─ *.service
+│  │  └─ *.service          # systemd unit to auto-run on Raspberry Pi
 │  └─ V2/
-│     ├─ config.yaml   # includes backend server address
-│     └─ *.service
+│     ├─ config.yaml        # includes backend server address (apiIngestURL)
+│     └─ *.service          # systemd unit to auto-run on Raspberry Pi
 └─ backend/
-├─ docker-compose.yml
-├─ api/             # Go REST API (ingest endpoint)
-├─ db/init/         # SQL init scripts (table/index creation)
-└─ grafana/         # provisioning (optional); dashboards are manual
+├─ docker-compose.yml    # runs Postgres + API + Grafana
+├─ api/                  # Go REST API (ingest endpoint)
+├─ db/init/              # SQL init scripts (table/index creation)
+└─ grafana/              # optional provisioning; dashboards are manual
 
 ````
 
 ---
 
-## Device code overview (how it works)
+## Device code (Raspberry Pi)
 
-The Raspberry Pi app runs on a timer (`sendRateSecond`) and, each tick:
+### What data is collected
+The device app collects:
+- **Environmental sensor(s):** e.g., DHT temperature + humidity
+- **Particulate sensor:** PMS readings
+- **GPS:** fix/lat/lon/alt/satellites (when available)
+- **System snapshot:** CPU %, CPU temp, load averages, memory usage, uptime
+- **Network:** local IP + public IP
+- **Errors:** if any sensor read fails, the error is recorded in JSON
 
-1. Reads sensors concurrently:
-   - DHT (temperature + humidity)
-   - PMS particulate sensor (PM readings)
-   - GPS (position/fix/sats)
-2. Reads system + network snapshot:
-   - CPU %, CPU temp, load averages
-   - Memory, uptime
-   - Local + public IP
-3. Builds **one JSON record** per tick (single compact “log line”)
-4. Sends it:
-   - **V1:** to Google Forms (ends up in Google Sheet)
-   - **V2:** to the backend API `/ingest` (stored in Postgres)
+### Modularity (how to add/change sensors)
+The code is written to be modular:
+- Each sensor has its own **connection builder + reader** function.
+- `main()` just orchestrates calling these readers and assembling the final JSON.
 
-### Modularity (adding/changing sensors)
-The device code is designed to be modular: each sensor has its own reader/builder (connection setup + read logic).
-To add a new sensor or change an existing one, you typically only need to update the sensor’s connection builder/reader
-and then include its output in the assembled JSON record.
+✅ In practice: to add a new sensor or swap a sensor model, you usually only edit the reader/builder for that sensor and then include its output in the JSON record.
 
 ---
 
 ## DeviceCode V1 (stable: Google Sheet)
 
-### When to use
-Use V1 if you want the simplest “works now” pipeline using Google Sheets.
+### When to use V1
+Use V1 if you want the simplest pipeline and don’t want to run your own server yet.
 
-### Configuration
-Its already configed, so dont touch it unless you really know what you want to do.
+### Config
+
+Everything is configured now, So just update config files if you really know what you are doing!
+
 Edit:
 - `deviceCode/V1/config.yaml`
 
-### Autostart on Raspberry Pi (systemd)
-V1 includes a `*.service` file. Install it like this:
+### Auto-run on boot (systemd)
+V1 includes a `*.service` file so the app starts automatically when the Pi boots.
 
+Typical install steps:
 ```bash
-# Copy your service file
+# 1) Copy the service file into systemd’s unit folder
 sudo cp deviceCode/V1/app.service /etc/systemd/system/
 
-# Reload + enable + start
+# 2) Tell systemd to reload unit definitions (required after changes)
 sudo systemctl daemon-reload
+
+# 3) Enable = start at boot, Start = run now
 sudo systemctl enable app.service
 sudo systemctl start app.service
 
-# Check status / logs
+# 4) Check status and live logs
 sudo systemctl status app.service
 journalctl -u app.service -f
 ````
+
+Notes:
+
+* `systemctl daemon-reload` is needed after creating/modifying unit files so systemd sees your latest changes. ([Red Hat Documentation][1])
+* `systemctl enable` sets the service to start automatically at boot. ([digitalocean.com][2])
 
 ---
 
 ## DeviceCode V2 (backend: REST API)
 
-### When to use
+### When to use V2
 
-Use V2 if you want your own database + Grafana visualization stack.
+Use V2 if you want:
 
-### Configuration
+* Long-term storage in a database
+* Dashboards & charts in Grafana
+* More control over the pipeline
+
+### Config
 
 Edit:
 
 * `deviceCode/V2/config.yaml`
 
-V2 config is the same as V1 **plus** an extra field for the backend server address, for example:
+V2 config is the same as V1 **plus** the backend ingest URL:
 
 ```yaml
 apiIngestURL: "http://<YOUR_BACKEND_PUBLIC_IP_OR_DOMAIN>:8080/ingest"
 ```
 
-✅ **Important:** After you deploy the backend, paste the backend machine’s **public IP address or domain** here.
+✅ Important:
 
-### Autostart on Raspberry Pi (systemd)
+* You must paste your backend server’s **public IP address or domain** here so the Raspberry Pi can reach it.
 
-Same as V1: install the V2 `*.service` file under `/etc/systemd/system/` and `enable` it.
+### Auto-run on boot (systemd)
+
+Same systemd flow as V1, but use the V2 `.service` file.
 
 ---
 
-## Backend (Dockerized)
+## Backend (Dockerized: Postgres + API + Grafana)
 
-Everything in `backend/` is dockerized. You’ll need a Linux machine that can run Docker.
+### What “dockerized” means (plain English)
 
-### Prerequisites
+The backend uses **Docker Compose** to run multiple services together:
 
-* Docker + Docker Compose plugin installed
-* Open ports (recommended):
+* A **database** (Postgres)
+* An **API server** (Go app)
+* A **dashboard UI** (Grafana)
 
-    * `8080` (API)
-    * `3000` (Grafana)
-    * `5432` (Postgres) — optional to expose publicly; usually keep private
+Docker Compose lets you define and run all containers with a single YAML file and one command. ([Docker Documentation][3])
+
+### Requirements (backend machine)
+
+* A Linux machine (VPS, server, mini PC, etc.)
+* Docker + Docker Compose installed
+* Network ports open (typical):
+
+    * `8080` for the API
+    * `3000` for Grafana
+    * `5432` for Postgres (usually keep private; only expose if needed)
 
 ### Start the backend
 
+From the `backend/` directory:
+
 ```bash
-cd backend
 docker compose up -d --build
 ```
 
-This starts:
+What this does:
 
-* Postgres (database)
-* API (REST ingest service)
-* Grafana (dashboard/visualization UI)
+* Builds the API container (from `backend/api/Dockerfile`)
+* Starts Postgres, API, Grafana containers
+* Keeps them running in the background (`-d`) ([Docker Documentation][4])
 
-### Database initialization
+### Database initialization (automatic on first run)
 
-If you use `backend/db/init/`, Postgres will automatically run `.sql` scripts in there on first startup (fresh volume).
-That’s where the `sensor_log` table/indexes should be created.
+Postgres will automatically run any `.sql` scripts placed in:
+
+* `backend/db/init/` (mounted to `/docker-entrypoint-initdb.d`)
+
+This only runs on **first startup** when the database volume is empty. ([hub.docker.com][5])
+
+That’s where you create the main table (example):
+
+* `sensor_log(ts timestamptz, payload jsonb)`
 
 ---
 
 ## Grafana setup (manual dashboards)
 
-Grafana is running at:
+### Open Grafana
+
+Visit:
 
 * `http://<YOUR_BACKEND_PUBLIC_IP_OR_DOMAIN>:3000`
 
-Login with the credentials configured in `docker-compose.yml`.
+Login using the credentials from `backend/docker-compose.yml`.
 
-### Add Postgres datasource
+### Connect Grafana to Postgres (datasource)
 
-1. In Grafana: **Connections → Add new connection**
-2. Search: **PostgreSQL**
-3. Configure host/user/password/db (from docker-compose)
+Grafana has a built-in PostgreSQL datasource. ([Grafana Labs][6])
+To configure it, you’ll provide:
 
-### Create dashboards
+* Host / Port
+* Database name
+* Username / Password ([Grafana Labs][7])
 
-Dashboards/visualizations are created manually based on your needs.
-Typical first panels:
+### Create dashboards (manual)
+
+This project intentionally leaves dashboards manual because requirements vary.
+Common “first dashboards”:
 
 * PM2.5 / PM10 over time
 * Temperature & humidity over time
-* CPU temperature, load averages, memory usage
-* GPS fix quality / satellites count
-* “Errors” occurrences
+* CPU temp and CPU %
+* Memory used / load averages
+* GPS fix / satellites
+* Errors count over time
 
 ---
 
-## Quick test (API ingest)
+## Quick test (does ingest work?)
 
-From the backend server (or any machine that can reach it):
+From any machine that can reach the backend:
 
 ```bash
 curl -X POST "http://<YOUR_BACKEND_PUBLIC_IP_OR_DOMAIN>:8080/ingest" \
@@ -187,31 +250,58 @@ curl -X POST "http://<YOUR_BACKEND_PUBLIC_IP_OR_DOMAIN>:8080/ingest" \
   -d '{"ts":"2025-12-16T12:34:56Z","pm":{"PM2_5_CF1":12},"sys":{"cpu_pct":3.2}}'
 ```
 
-If it returns an ID (or HTTP 200/201), the payload is stored.
+If you get a success response (often includes an `id`), the payload should now be stored in Postgres.
 
 ---
 
-## Common troubleshooting
+## Step-by-step “first time setup” checklist
 
-### Device can’t send to backend
+### A) Backend machine (server)
 
-* Check V2 `backendServerAddress` is reachable from the Pi
-* Confirm firewall/security group allows inbound `8080`
-* Confirm API container is running: `docker ps`
-* Check API logs: `docker logs sensors-api -f`
+1. Install Docker + Docker Compose
+2. `cd backend`
+3. `docker compose up -d --build`
+4. Open Grafana (`:3000`)
+5. Add Postgres datasource + create dashboards (manual)
+
+### B) Raspberry Pi (device)
+
+1. Choose V1 or V2:
+
+    * V1 → Google Sheet
+    * V2 → your backend
+2. Edit the correct config file:
+
+    * V1: `deviceCode/V1/config.yaml`
+    * V2: `deviceCode/V2/config.yaml` (set `apiIngestURL`!)
+3. Install and enable the `.service` so it runs at boot
+4. Verify logs with `journalctl -u <service> -f`
+
+---
+
+## Troubleshooting
+
+### Device can’t send to backend (V2)
+
+* Make sure `apiIngestURL` uses the **public IP/domain** of the backend server
+* Confirm the backend server firewall/security group allows inbound `8080`
+* Check backend container health:
+
+    * `docker ps`
+    * `docker logs sensors-api -f`
 
 ### Grafana can’t connect to Postgres
 
-* In Grafana datasource config, the host should usually be the Docker service name (e.g., `postgres:5432`) **if configured inside the same compose network**
-* Verify Postgres is healthy: `docker ps`, `docker logs sensors-postgres`
+* If Grafana is running in the same Docker Compose network, the host is usually the service name:
 
-### Service isn’t auto-starting on Pi
+    * `postgres:5432`
+* Confirm Postgres is running:
 
-* Ensure `daemon-reload` was run after copying the service
-* Check status/logs:
+    * `docker logs sensors-postgres -f`
 
-    * `systemctl status <service>`
-    * `journalctl -u <service> -f`
+### systemd service won’t start on Pi
 
----
+* Run: `sudo systemctl daemon-reload` after editing/copying service files ([Red Hat Documentation][1])
+* Check: `sudo systemctl status <service>`
+* Logs: `journalctl -u <service> -f`
 
