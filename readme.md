@@ -1,4 +1,4 @@
-# Sensor Logger (Raspberry Pi → Backend → Grafana)
+# Sensor Logger (Raspberry Pi → Backend → Grafana) 
 
 This project turns a Raspberry Pi into a small “data logger” that reads sensors + device health metrics on a schedule and then sends the data to either:
 
