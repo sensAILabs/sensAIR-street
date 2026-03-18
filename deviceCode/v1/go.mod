@@ -1,6 +1,6 @@
-module deviceCode
+module devicecode
 
-go 1.25
+go 1.22.6
 
 require (
 	github.com/MichaelS11/go-dht v0.1.1
@@ -11,9 +11,7 @@ require (
 
 require (
 	github.com/creack/goselect v0.1.2 // indirect
-	github.com/kr/pretty v0.2.0 // indirect
-	golang.org/x/sys v0.37.0 // indirect
-	gopkg.in/check.v1 v1.0.0-20190902080502-41f04d3bba15 // indirect
+	golang.org/x/sys v0.19.0 // indirect
 	periph.io/x/conn/v3 v3.7.2 // indirect
 	periph.io/x/host/v3 v3.8.5 // indirect
 )
