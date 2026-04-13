@@ -27,7 +27,6 @@ import (
 	"time"
 
 	"github.com/MichaelS11/go-dht"
-	nmea "github.com/adrianmo/go-nmea"
 	serial "go.bug.st/serial"
 	"gopkg.in/yaml.v3"
 )
@@ -475,112 +474,6 @@ type GPSFix struct {
 	Satellites int
 	FixQuality string // "0" no fix, "1" GPS fix, "2" DGPS, etc. (NMEA GGA)
 	HasFix     bool
-}
-
-func GetGPSReader(ctx context.Context) (
-	func(ctx context.Context) (GPSFix, error),
-	func(),
-	error,
-) {
-	log.Println("Init GetGPSReader...")
-
-	mode := &serial.Mode{BaudRate: 9600}
-
-	port, err := serial.Open(CNF.GPSPortName, mode)
-	if err != nil {
-		port, err = serial.Open(CNF.GPSPortNameAlt, mode)
-		if err != nil {
-			return nil, func() {}, err
-		}
-	}
-	err = port.SetReadTimeout(time.Second)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	var mu sync.RWMutex
-	var lastFix GPSFix
-	var lastErr error
-
-	// Background reader goroutine
-	go func() {
-		defer log.Println("GPS reader stopped")
-
-		backoff := time.Second * 2
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			br := bufio.NewReader(port)
-
-			line, err := br.ReadString('\n')
-			if err != nil {
-				log.Printf("GPS read error: %v", err)
-
-				mu.Lock()
-				lastErr = err
-				mu.Unlock()
-
-				// 🔴 Pause before retry
-				time.Sleep(backoff)
-				continue
-			}
-
-			msg, err := nmea.Parse(line)
-			if err != nil {
-				continue
-			}
-
-			var fix GPSFix
-
-			switch v := msg.(type) {
-			case nmea.RMC:
-				if v.Validity == "A" {
-					fix.Latitude = v.Latitude
-					fix.Longitude = v.Longitude
-					fix.HasFix = true
-				}
-
-			case nmea.GGA:
-				fix.Latitude = v.Latitude
-				fix.Longitude = v.Longitude
-				fix.FixQuality = v.FixQuality
-				fix.Satellites = int(v.NumSatellites)
-				fix.AltitudeM = v.Altitude
-				if v.FixQuality != "0" {
-					fix.HasFix = true
-				}
-			}
-
-			if fix.HasFix {
-				mu.Lock()
-				lastFix = fix
-				lastErr = nil
-				mu.Unlock()
-			}
-		}
-	}()
-
-	reader := func(ctx context.Context) (GPSFix, error) {
-		mu.RLock()
-		defer mu.RUnlock()
-
-		if lastErr != nil {
-			return GPSFix{}, lastErr
-		}
-
-		return lastFix, nil
-	}
-
-	closer := func() {
-		_ = port.Close()
-	}
-
-	return reader, closer, nil
 }
 
 func GetGPSReaderPassive(ctx context.Context) (
