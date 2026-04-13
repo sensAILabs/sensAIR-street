@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/warthog618/go-gpiocdev"
+
 	"io"
 	"log"
 	"net"
@@ -37,6 +39,7 @@ var CNF fileConfig
 type fileConfig struct {
 	DhtPinName                string `yaml:"dhtPinName"`
 	DhtRetry                  int    `yaml:"dhtRetry"`
+	LedPinName                string `yaml:"ledPinName"`
 	DhtSensorType             string `yaml:"dhtSensorType"`
 	PMPinName                 string `yaml:"PMPinName"`
 	GPSPortName               string `yaml:"gpsPortName"`
@@ -51,26 +54,6 @@ type fileConfig struct {
 
 /* ---------- main: now gathers SYS + NET too ---------- */
 
-var dhtReaderConst func(ctx context.Context) (HumidityTemperature, error)
-
-func getDhtReader() func(ctx context.Context) (HumidityTemperature, error) {
-
-	if dhtReaderConst != nil {
-		return dhtReaderConst
-	}
-	dhtReader2, err := GetTemperatureHumidityReader()
-	if err != nil {
-		dhtReaderConst = nil
-		log.Printf("error initializing DHT: %v", err)
-
-		return func(ctx context.Context) (HumidityTemperature, error) {
-			return HumidityTemperature{}, err
-		}
-	}
-	dhtReaderConst = dhtReader2
-	return dhtReaderConst
-}
-
 var GPSReaderConst func(ctx context.Context) (GPSFix, error)
 
 func getGPSReader() func(ctx context.Context) (GPSFix, error) {
@@ -79,7 +62,7 @@ func getGPSReader() func(ctx context.Context) (GPSFix, error) {
 	}
 	gps, _, err := GetGPSReader()
 	if err != nil {
-		dhtReaderConst = nil
+		GPSReaderConst = nil
 		log.Printf("error initializing GPS: %v", err)
 		return func(ctx context.Context) (GPSFix, error) {
 			return GPSFix{}, err
@@ -102,32 +85,23 @@ func main() {
 	// todo:  add default config
 
 	log.Printf("CNF: %+v", CNF)
-	actLED, pwrLED := ledPaths()
-
-	// if you want the red LED when possible, try it first and fall back to ACT
-	statusLight := pwrLED
-	if statusLight == "" {
-		statusLight = actLED
-	}
-	blinkOnce(statusLight)
+	initLED()
+	blinkOnce()
 
 	// Init SDS011 (GetPMS7003Reader)
-	pmReader, closePM, err := GetPMS7003Reader()
+	// Ctrl-C / SIGTERM -> cancel context, stop ticker, clean exit
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pmReader, closePM, err := GetPMS5003Reader(ctx)
 	if err != nil {
 		log.Printf("error initializing PMS7003: %v", err)
 	}
 	defer closePM()
 
-	// Init GPS (NEO-6M on /dev/ttyACM0)
-
-	//defer closeGPS()
-
-	// Init System/Net snapshot reader
 	sysReader := GetSystemSnapshotReader()
 
-	// Ctrl-C / SIGTERM -> cancel context, stop ticker, clean exit
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	getTemperatureHumidityReader, _ := GetTemperatureHumidityReader(ctx)
 
 	period := 5 * time.Second
 	if CNF.SendRateSecond > 0 {
@@ -146,7 +120,7 @@ func main() {
 			// Read sensors concurrently, then print one JSON line.
 			var (
 				dhtVal HumidityTemperature
-				pmVal  PMS7003Data
+				pmVal  PMSATMData
 				gpsVal GPSFix
 				sysVal SystemSnapshot
 
@@ -154,11 +128,11 @@ func main() {
 			)
 
 			wg.Add(4)
-
+			fmt.Println("Time start requesting sensors: ", time.Now())
 			go func() {
 				defer wg.Done()
 
-				dhtVal, dhtErr = getDhtReader()(ctx)
+				dhtVal, dhtErr = getTemperatureHumidityReader(ctx)
 
 			}()
 
@@ -184,6 +158,7 @@ func main() {
 			wg.Wait()
 
 			now := time.Now().UTC().Format(time.RFC3339)
+			fmt.Println("Time all sensors responded: ", now)
 
 			rec := LogLine{
 				TS: now,
@@ -257,15 +232,15 @@ func main() {
 			err = SubmitToGoogleFormJSONOnly(ctxPost, string(recordJson))
 			cancel()
 			if err != nil {
-				blinkOnce(statusLight, time.Duration(time.Second*1))
+				blinkOnce(time.Duration(time.Second * 1))
 				log.Printf("form submit error: %v", err)
 			} else {
 
 				// only blink if the POST worked
 
-				blinkOnce(statusLight)
+				blinkOnce()
 				time.Sleep(300 * time.Millisecond)
-				blinkOnce(statusLight)
+				blinkOnce()
 
 			}
 		}
@@ -279,28 +254,70 @@ type HumidityTemperature struct {
 	Temperature float64
 }
 
-func GetTemperatureHumidityReader() (func(ctx context.Context) (HumidityTemperature, error), error) {
+func GetTemperatureHumidityReader(ctx context.Context) (res func(ctx context.Context) (HumidityTemperature, error), initErr error) {
 	log.Println("Init getDhtReader...")
-	if err := dht.HostInit(); err != nil {
-		return nil, err
+
+	timeNow := time.Now()
+	defer func() {
+		log.Printf("Time passed to Init getDhtReader done: %v", time.Since(timeNow))
+	}()
+	if initErr = dht.HostInit(); initErr != nil {
+		return func(ctx context.Context) (HumidityTemperature, error) {
+			return HumidityTemperature{}, initErr
+		}, initErr
 	}
-	sensor, err := dht.NewDHT(CNF.DhtPinName, dht.Celsius, CNF.DhtSensorType)
-	if err != nil {
-		return nil, err
+	sensor, initErr := dht.NewDHT(CNF.DhtPinName, dht.Celsius, CNF.DhtSensorType)
+	if initErr != nil {
+		return func(ctx context.Context) (HumidityTemperature, error) {
+			return HumidityTemperature{}, initErr
+		}, initErr
 	}
+
+	var (
+		temp, hu float64
+		lastErr  error
+		mu       sync.RWMutex
+	)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				lastErr = ctx.Err()
+				return
+			default:
+
+			}
+			h, t, err := sensor.Read()
+			if err != nil {
+				mu.Lock()
+				lastErr = err
+				mu.Unlock()
+				continue
+			}
+			mu.Lock()
+			lastErr = nil
+			temp = t
+			hu = h
+			mu.Unlock()
+			time.Sleep(time.Second * 2)
+
+		}
+
+	}()
 	return func(ctx context.Context) (HumidityTemperature, error) {
 		log.Println("Read getDhtReader...")
-		defer log.Println("Read getDhtReader Done...")
+		timeNow = time.Now()
+		defer func() {
+			log.Printf("Time passed to Read getDhtReader done: %v", time.Since(timeNow))
+		}()
 		select {
 		case <-ctx.Done():
 			return HumidityTemperature{}, ctx.Err()
 		default:
 		}
-		h, t, err := sensor.ReadRetry(CNF.DhtRetry)
-		if err != nil {
-			return HumidityTemperature{}, err
-		}
-		return HumidityTemperature{Humidity: h, Temperature: t}, nil
+		mu.Lock()
+		defer mu.Unlock()
+		return HumidityTemperature{Humidity: hu, Temperature: temp}, lastErr
 	}, nil
 }
 
@@ -312,248 +329,133 @@ func GetTemperatureHumidityReader() (func(ctx context.Context) (HumidityTemperat
 //	PM10  int // PM10  (ambient)
 //}
 
-type PMS7003Data struct {
-	// Concentration based on standard particle
-	PM1_0_CF1  uint16
-	PM2_5_CF1  uint16
-	PM10_0_CF1 uint16
-
-	// Concentration under atmospheric environment
+type PMSATMData struct {
 	PM1_0_ATM  uint16
 	PM2_5_ATM  uint16
 	PM10_0_ATM uint16
-
-	// Number of particles per 0.1L of air
-	Count_0_3um  uint16
-	Count_0_5um  uint16
-	Count_1_0um  uint16
-	Count_2_5um  uint16
-	Count_5_0um  uint16
-	Count_10_0um uint16
 }
 
-// GetPMS7003Reader Binary protocol per Plantower datasheet:
-//
-//	Header: 0x42 0x4D
-//	Length: 2 bytes (big-endian) -> typically 28
-//	Payload: 28 bytes containing CF=1 and ambient values
-//	Checksum: 2 bytes (big-endian); sum of all bytes from header to end-2
-//
-// We read frames until one validates, then return ambient PM values.
-func GetPMS7003Reader() (
-	func(ctx context.Context) (PMS7003Data, error),
+func GetPMS5003Reader(ctx context.Context) (
+	func(ctx context.Context) (PMSATMData, error),
 	func(),
 	error,
 ) {
-	log.Println("INIT GetPMS7003Reader... ", CNF.PMPinName)
 
-	////mode := &serial.Mode{BaudRate: 9600}
-	//mode := &serial.Mode{
-	//	BaudRate: 9600,
-	//	Parity:   serial.NoParity,
-	//	DataBits: 8,
-	//	StopBits: serial.OneStopBit,
-	//}
-	//sp, err := serial.Open(CNF.PMPinName, mode)
-	//if err != nil {
-	//	return nil, func() {}, err
-	//}
-	//
-	//// Small read timeout so we can cancel quickly
-	//if err := sp.SetReadTimeout(5 * time.Second); err != nil {
-	//	log.Println("SetReadTimeout Warn:", err)
-	//}
-	//br := bufio.NewReader(sp)
-
+	log.Println("INIT GetPMS5003Reader...")
+	nowLog := time.Now()
+	defer func() {
+		log.Println("Done GetPMS5003Reader..., Timestamped:", time.Since(nowLog))
+	}()
 	mode := &serial.Mode{
 		BaudRate: 9600,
 		DataBits: 8,
 		Parity:   serial.NoParity,
 		StopBits: serial.OneStopBit,
 	}
-	readFrame := func(ctx context.Context) (PMS7003Data, error) {
-		log.Println("Read GetPMS7003Reading...")
-		defer log.Println("Read GetPMS7003Reading Done...")
-		port, err := serial.Open(CNF.PMPinName, mode)
-		if err != nil {
-			return PMS7003Data{}, err
-		}
-		defer port.Close()
 
-		// Seek header 0x42 0x4D
-		one := make([]byte, 1)
-		for {
-			select {
-			case <-ctx.Done():
-				return PMS7003Data{}, ctx.Err()
-			default:
-			}
+	port, err := serial.Open(CNF.PMPinName, mode)
+	if err != nil {
+		return nil, func() {}, err
+	}
 
-			// Seek header 0x42 0x4D
-			if _, err := io.ReadFull(port, one); err != nil {
-				log.Fatalf("read: %v", err)
-			}
-			if one[0] != 0x42 {
+	var (
+		mu        sync.RWMutex
+		latest    PMSATMData
+		lastError error
+		running   = true
+	)
+	closer := func() {
+		running = false
+		_ = port.Close()
+	}
+
+	// --- BACKGROUND READER ---
+	go func() {
+		defer log.Println("PMS5003 reader stopped")
+
+		buf := make([]byte, 1)
+		frame := make([]byte, 32)
+
+		for running {
+			if ctx.Err() != nil {
+				lastError = ctx.Err()
+				closer()
 				continue
 			}
-			if _, err := io.ReadFull(port, one); err != nil {
-				log.Fatalf("read: %v", err)
+			// find header 0x42
+			if _, err := port.Read(buf); err != nil {
+				lastError = err
+				continue
 			}
-			if one[0] != 0x4D {
+			if buf[0] != 0x42 {
 				continue
 			}
 
-			// Read remaining 30 bytes (total frame length = 32)
+			// check second byte 0x4D
+			if _, err := port.Read(buf); err != nil {
+				lastError = err
+				continue
+			}
+			if buf[0] != 0x4D {
+				continue
+			}
+
+			// read remaining 30 bytes
 			rest := make([]byte, 30)
 			if _, err := io.ReadFull(port, rest); err != nil {
-				// If we can't read a full frame, start over looking for the next header
+				lastError = err
 				continue
 			}
-			frame := append([]byte{0x42, 0x4D}, rest...) // 32 bytes
 
-			// Verify checksum: sum of bytes 0..29 (first 30 bytes) equals big-endian uint16 at bytes 30..31
+			frame[0] = 0x42
+			frame[1] = 0x4D
+			copy(frame[2:], rest)
+
+			// checksum validation
 			var sum uint32
 			for i := 0; i < 30; i++ {
 				sum += uint32(frame[i])
 			}
 			cs := binary.BigEndian.Uint16(frame[30:32])
 			if uint16(sum&0xFFFF) != cs {
-				// Bad frame; resync
-				continue
+				continue // bad frame
 			}
 
-			// Decode values (big-endian 16-bit)
-			// Offsets per PMS7003 datasheet:
-			//  4..5: PM1.0 (CF=1), 6..7: PM2.5 (CF=1), 8..9: PM10 (CF=1)
-			// 10..11: PM1.0 (ATM), 12..13: PM2.5 (ATM), 14..15: PM10 (ATM)
-			pm1Atm := binary.BigEndian.Uint16(frame[10:12])
-			pm25Atm := binary.BigEndian.Uint16(frame[12:14])
-			pm10Atm := binary.BigEndian.Uint16(frame[14:16])
-			fmt.Printf("Time: %s, PM1.0: %d µg/m³  PM2.5: %d µg/m³  PM10: %d µg/m³\n", time.Now().String(), pm1Atm, pm25Atm, pm10Atm)
-			return PMS7003Data{
-				PM1_0_CF1:  pm1Atm,
-				PM2_5_CF1:  pm25Atm,
-				PM10_0_CF1: pm10Atm,
-			}, nil
-			//
-			//// Read a full 32-byte data frame.
-			//// The PMS7003 frame is 32 bytes long, with a 2-byte header (0x42, 0x4d).
-			//buffer := make([]byte, 32)
-			//n, err := br.Read(buffer)
-			//if err != nil {
-			//	return PMS7003Data{}, err
-			//	//log.Printf("Error reading from serial port: %v\n", err)
-			//	//continue
-			//}
-			//
-			//if n < 32 {
-			//	continue // Wait for a full frame
-			//}
-			//
-			//// Verify start characters (0x42, 0x4d) and frame length (0x00, 0x1c for 28 data bytes).
-			//if buffer[0] != 0x42 || buffer[1] != 0x4d {
-			//	continue // Discard invalid frame
-			//}
-			//
-			//var data PMS7003Data
-			//
-			//// Parse the data frame according to the datasheet.
-			//// The values are Big Endian (MSB first).
-			//data.PM1_0_CF1 = binary.BigEndian.Uint16(buffer[4:6])
-			//data.PM2_5_CF1 = binary.BigEndian.Uint16(buffer[6:8])
-			//data.PM10_0_CF1 = binary.BigEndian.Uint16(buffer[8:10])
-			//
-			//data.PM1_0_ATM = binary.BigEndian.Uint16(buffer[10:12])
-			//data.PM2_5_ATM = binary.BigEndian.Uint16(buffer[12:14])
-			//data.PM10_0_ATM = binary.BigEndian.Uint16(buffer[14:16])
-			//
-			//data.Count_0_3um = binary.BigEndian.Uint16(buffer[16:18])
-			//data.Count_0_5um = binary.BigEndian.Uint16(buffer[18:20])
-			//data.Count_1_0um = binary.BigEndian.Uint16(buffer[20:22])
-			//data.Count_2_5um = binary.BigEndian.Uint16(buffer[22:24])
-			//data.Count_5_0um = binary.BigEndian.Uint16(buffer[24:26])
-			//data.Count_10_0um = binary.BigEndian.Uint16(buffer[26:28])
-			//
-			//// Note: Checksum validation should be added for robust applications.
-			//
-			//fmt.Printf("--- PMS7003 Reading ---\n")
-			//fmt.Printf("PM 1.0 (CF1): %d ug/m³\n", data.PM1_0_CF1)
-			//fmt.Printf("PM 2.5 (CF1): %d ug/m³\n", data.PM2_5_CF1)
-			//fmt.Printf("PM 10.0 (CF1): %d ug/m³\n", data.PM10_0_CF1)
-			//fmt.Printf("PM 1.0 (Atmospheric): %d ug/m³\n", data.PM1_0_ATM)
-			//fmt.Printf("PM 2.5 (Atmospheric): %d ug/m³\n", data.PM2_5_ATM)
-			//fmt.Printf("PM 10.0 (Atmospheric): %d ug/m³\n", data.PM10_0_ATM)
-			//fmt.Println("-----------------------")
-			//
-			//return data, nil
+			// extract atmospheric values (correct ones)
+			pm1 := binary.BigEndian.Uint16(frame[10:12])
+			pm25 := binary.BigEndian.Uint16(frame[12:14])
+			pm10 := binary.BigEndian.Uint16(frame[14:16])
 
-			//b, err := br.ReadByte()
-			//if err != nil {
-			//	return PMS7003Reading{}, err
-			//}
-			//if b != 0x42 {
-			//	continue
-			//}
-			//b2, err := br.ReadByte()
-			//if err != nil {
-			//	return PMS7003Reading{}, err
-			//}
-			//if b2 != 0x4D {
-			//	continue
-			//}
-			//// Read length (2 bytes)
-			//lenHi, err := br.ReadByte()
-			//if err != nil {
-			//	return PMS7003Reading{}, err
-			//}
-			//lenLo, err := br.ReadByte()
-			//if err != nil {
-			//	return PMS7003Reading{}, err
-			//}
-			//frameLen := int(lenHi)<<8 | int(lenLo)
-			//if frameLen <= 0 || frameLen > 1024 {
-			//	// invalid; resync
-			//	continue
-			//}
-			//
-			//// Read payload + checksum
-			//// payload N bytes + checksum 2 = frameLen bytes total after length field
-			//buf := make([]byte, frameLen)
-			//if _, err := io.ReadFull(br, buf); err != nil {
-			//	return PMS7003Reading{}, err
-			//}
-			//
-			//// Verify checksum: sum(header..payload) == checksum (big endian)
-			//sum := uint16(0x42) + uint16(0x4D) + uint16(lenHi) + uint16(lenLo)
-			//for i := 0; i < frameLen-2; i++ { // exclude checksum itself
-			//	sum += uint16(buf[i])
-			//}
-			//chk := uint16(buf[frameLen-2])<<8 | uint16(buf[frameLen-1])
-			//if sum != chk {
-			//	// bad frame; continue seeking
-			//	continue
-			//}
-			//
-			//// Payload layout (bytes are big-endian pairs):
-			////  0-1: PM1.0 CF=1    2-3: PM2.5 CF=1   4-5: PM10 CF=1
-			////  6-7: PM1.0 ambient 8-9: PM2.5 amb   10-11: PM10 amb
-			//// ... (rest are particle counts)
-			//if frameLen < 12+2 { // need at least ambient triplet present
-			//	continue
-			//}
-			//pm1 := int(buf[6])<<8 | int(buf[7])
-			//pm25 := int(buf[8])<<8 | int(buf[9])
-			//pm10 := int(buf[10])<<8 | int(buf[11])
-			//
-			//return PMS7003Reading{PM1_0: pm1, PM2_5: pm25, PM10: pm10}, nil
+			mu.Lock()
+			latest = PMSATMData{
+				PM1_0_ATM:  pm1,
+				PM2_5_ATM:  pm25,
+				PM10_0_ATM: pm10,
+			}
+			lastError = nil
+			mu.Unlock()
 		}
+	}()
+
+	// --- READER FUNCTION (non-blocking) ---
+	reader := func(ctx context.Context) (PMSATMData, error) {
+		timeNow := time.Now()
+		defer func() {
+			log.Printf("Time passed to Read PMS  done: %v", time.Since(timeNow))
+		}()
+		mu.RLock()
+		defer mu.RUnlock()
+
+		if lastError != nil {
+			return PMSATMData{}, lastError
+		}
+
+		return latest, nil
 	}
 
-	//closer := func() { _ = sp.Close() }
-	//closer := func() { log.Println("Close PMS7003Reader error: ", f.Close()) }
-	return readFrame, func() {
+	// --- CLEANUP ---
 
-	}, nil
+	return reader, closer, nil
 }
 
 /* ------------------- GPS (NEO-6M) ------------------- */
@@ -573,6 +475,10 @@ func GetGPSReader() (
 	error,
 ) {
 	log.Println("Init GetGPSReader...")
+	timeNow := time.Now()
+	defer func() {
+		log.Printf("Time passed to init GetGPSReader  done: %v", time.Since(timeNow))
+	}()
 	mode := &serial.Mode{BaudRate: 9600}
 	port, err := serial.Open(CNF.GPSPortName, mode)
 	if err != nil {
@@ -585,7 +491,10 @@ func GetGPSReader() (
 
 	reader := func(ctx context.Context) (GPSFix, error) {
 		log.Println("Read GetGPSReader...")
-		defer log.Println("Read GetGPSReader Done...")
+		timeNow = time.Now()
+		defer func() {
+			log.Printf("Time passed to Read GetGPSReader  done: %v", time.Since(timeNow))
+		}()
 		var latest GPSFix
 		deadline := time.Now().Add(2 * time.Second)
 		for i := 0; i < 50; i++ {
@@ -656,7 +565,10 @@ func GetSystemSnapshotReader() func(ctx context.Context) (SystemSnapshot, error)
 
 	return func(ctx context.Context) (SystemSnapshot, error) {
 		log.Println("Read GetSystemSnapshotReader...")
-		defer log.Println("Read GetSystemSnapshotReader Done...")
+		timeNow := time.Now()
+		defer func() {
+			log.Printf("Time passed to GetSystemSnapshotReader done: %v", time.Since(timeNow))
+		}()
 		// Local IP (UDP dial trick to discover primary outbound IP)
 		localIP := localIP()
 
@@ -973,14 +885,14 @@ func parseMeasureVolts(s string) (float64, error) {
 /* ------------------- JSON Log Types ------------------- */
 
 type LogLine struct {
-	TS     string       `json:"ts"`
-	DHT    *DHTReading  `json:"dht,omitempty"`
-	PM     *PMS7003Data `json:"pm,omitempty"`
-	GPS    *GPSReading  `json:"gps,omitempty"`
-	Net    *NetInfo     `json:"net,omitempty"`
-	Sys    *SysInfo     `json:"sys,omitempty"`
-	Power  *PowerInfo   `json:"power,omitempty"` // <— NEW
-	Errors []string     `json:"errors,omitempty"`
+	TS     string      `json:"ts"`
+	DHT    *DHTReading `json:"dht,omitempty"`
+	PM     *PMSATMData `json:"pm,omitempty"`
+	GPS    *GPSReading `json:"gps,omitempty"`
+	Net    *NetInfo    `json:"net,omitempty"`
+	Sys    *SysInfo    `json:"sys,omitempty"`
+	Power  *PowerInfo  `json:"power,omitempty"` // <— NEW
+	Errors []string    `json:"errors,omitempty"`
 }
 
 type DHTReading struct {
@@ -1073,75 +985,57 @@ func SubmitToGoogleFormJSONOnly(ctx context.Context, jsonStr string) error {
 	return nil
 }
 
-// --- LED helpers (put near your other helpers) ---
+// --- GPIO LED helpers (NEW) ---
 
-// find an LED directory that exists on this model
-func ledPaths() (act, pwr string) {
-	candidatesAct := []string{"/sys/class/leds/ACT", "/sys/class/leds/led0", "/sys/class/leds/actpwr"} // last is rare
-	for _, p := range candidatesAct {
-		if _, err := os.Stat(p); err == nil {
-			act = p
-			break
+var ledLine *gpiocdev.Line
+
+func initLED() {
+	chip, err := gpiocdev.NewChip("gpiochip0")
+	// todo check if we should close chip
+	if err != nil {
+		log.Fatalf("failed to open gpiochip: %v", err)
+	}
+	pinStr := strings.ToUpper(strings.TrimSpace(CNF.LedPinName))
+	pin := int(17)
+	if strings.HasPrefix(pinStr, "GPIO") {
+		numStr := strings.TrimPrefix(pinStr, "GPIO")
+		pinTemp, err := strconv.Atoi(numStr)
+		if err != nil {
+			log.Println("failed to parse GPIO pin for LED:", numStr)
+		} else {
+			pin = pinTemp
 		}
 	}
-	candidatesPwr := []string{"/sys/class/leds/PWR", "/sys/class/leds/led1"}
-	for _, p := range candidatesPwr {
-		if _, err := os.Stat(p); err == nil {
-			pwr = p
-			break
-		}
+
+	line, err := chip.RequestLine(pin, gpiocdev.AsOutput(0)) // GPIO17 (pin 11)
+	if err != nil {
+		log.Fatalf("failed to request GPIO17: %v", err)
 	}
-	return
+
+	ledLine = line
+	log.Println("GPIO LED initialized on GPIO17")
 }
 
-func ledSetTrigger(ledDir, trig string) error {
-	return os.WriteFile(ledDir+"/trigger", []byte(trig), 0o644)
-}
-func ledSetBrightness(ledDir string, on bool) error {
-	if ledDir == "" {
-		return nil
-	}
-	b := byte('0')
-	if on {
-		b = '1'
-	}
-	return os.WriteFile(ledDir+"/brightness", []byte{b}, 0o644)
-}
-
-// Blink once, ~100 ms
-func blinkOnce(ledDir string, OnDuration ...time.Duration) {
-	if ledDir == "" {
+func blinkOnce(onDuration ...time.Duration) {
+	if ledLine == nil {
 		return
 	}
-	if OnDuration == nil || len(OnDuration) == 0 {
-		OnDuration = []time.Duration{500 * time.Millisecond}
+
+	if len(onDuration) == 0 {
+		onDuration = []time.Duration{1000 * time.Millisecond}
 	}
-	log.Println("blinking ledDir:", ledDir)
-	// put LED under manual control; try 'none' first, some models prefer 'gpio'
-	err := ledSetTrigger(ledDir, "none")
+
+	log.Println("Blinking GPIO LED")
+
+	err := ledLine.SetValue(1)
 	if err != nil {
-		log.Println("error on blinking once, ledSetTrigger:", err)
+		log.Println("failed to set LED value:", err)
+		return
 	}
-	if err := ledSetBrightness(ledDir, true); err == nil {
-		time.Sleep(OnDuration[0])
-		err = ledSetBrightness(ledDir, false)
-		if err != nil {
-			log.Println("error on blinking once, ledSetBrightness:", err)
-		}
-	} else {
-		// fallback if 'none' fails on this model
-		err = ledSetTrigger(ledDir, "gpio")
-		if err != nil {
-			log.Println("error on blinking once, ledSetTrigger, gpio:", err)
-		}
-		err = ledSetBrightness(ledDir, true)
-		if err != nil {
-			log.Println("error on blinking once, ledSetBrightness, true:", err)
-		}
-		time.Sleep(OnDuration[0])
-		err = ledSetBrightness(ledDir, false)
-		if err != nil {
-			log.Println("error on blinking once, ledSetBrightness, false:", err)
-		}
+	time.Sleep(onDuration[0])
+	err = ledLine.SetValue(0)
+	if err != nil {
+		log.Println("failed to set LED value:", err)
+		return
 	}
 }

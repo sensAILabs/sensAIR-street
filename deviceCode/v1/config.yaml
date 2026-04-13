@@ -3,6 +3,8 @@ dhtPinName: "GPIO4"
 dhtRetry: 10
 dhtSensorType: ""
 
+ledPinName: "GPIO17"
+
 PMPinName: "/dev/ttyS0"
 gpsPortName: "/dev/ttyACM0"
 gpsPortNameAlt: "/dev/ttyACM1"
