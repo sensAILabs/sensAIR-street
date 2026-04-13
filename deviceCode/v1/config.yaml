@@ -1,9 +1,9 @@
 # config.yaml (embedded default)
-dhtPinName: "GPIO4"
+dhtPinName: 4
 dhtRetry: 10
 dhtSensorType: ""
 
-ledPinName: "GPIO17"
+ledPinName: 17
 
 PMPinName: "/dev/ttyS0"
 gpsPortName: "/dev/ttyACM0"
@@ -13,5 +13,5 @@ gpsPortNameAlt: "/dev/ttyACM1"
 sendRateSecond: 5
 publicIPHTTPTimeoutSecond: 2
 
-googleFormID: "1FAIpQLScv6p6svPoaSMJtcF9WYaXByV1nGcVfhE6sd23P-HaDmuMXkw"
-payloadEntry: "entry.2022974183"
+googleFormID: "1FAIpQLSdnPOlELwEbAsA4swu79SbtyFupXMjLhpGqJYQhfbKxJ4-ZUQ"
+payloadEntry: "entry.365948800"

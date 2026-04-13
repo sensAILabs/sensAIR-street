@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"net/url"
+	"regexp"
 
 	"encoding/json"
 	"fmt"
@@ -25,7 +26,7 @@ import (
 	"syscall"
 	"time"
 
-	dht "github.com/MichaelS11/go-dht"
+	"github.com/MichaelS11/go-dht"
 	nmea "github.com/adrianmo/go-nmea"
 	serial "go.bug.st/serial"
 	"gopkg.in/yaml.v3"
@@ -37,9 +38,9 @@ var CNF fileConfig
 
 // Use an exported mirror for YAML decoding.
 type fileConfig struct {
-	DhtPinName                string `yaml:"dhtPinName"`
+	DhtPinName                int    `yaml:"dhtPinName"`
 	DhtRetry                  int    `yaml:"dhtRetry"`
-	LedPinName                string `yaml:"ledPinName"`
+	LedPinName                int    `yaml:"ledPinName"`
 	DhtSensorType             string `yaml:"dhtSensorType"`
 	PMPinName                 string `yaml:"PMPinName"`
 	GPSPortName               string `yaml:"gpsPortName"`
@@ -56,11 +57,11 @@ type fileConfig struct {
 
 var GPSReaderConst func(ctx context.Context) (GPSFix, error)
 
-func getGPSReader() func(ctx context.Context) (GPSFix, error) {
+func getGPSReader(ctx context.Context) func(ctx context.Context) (GPSFix, error) {
 	if GPSReaderConst != nil {
 		return GPSReaderConst
 	}
-	gps, _, err := GetGPSReader()
+	gps, _, err := GetGPSReaderPassive(ctx)
 	if err != nil {
 		GPSReaderConst = nil
 		log.Printf("error initializing GPS: %v", err)
@@ -146,7 +147,7 @@ func main() {
 			go func() {
 				defer wg.Done()
 
-				gpsVal, gpsErr = getGPSReader()(ctx)
+				gpsVal, gpsErr = getGPSReader(ctx)(ctx)
 
 			}()
 
@@ -250,8 +251,8 @@ func main() {
 /* ------------------- DHT ------------------- */
 
 type HumidityTemperature struct {
-	Humidity    float64
-	Temperature float64
+	Humidity    float32
+	Temperature float32
 }
 
 func GetTemperatureHumidityReader(ctx context.Context) (res func(ctx context.Context) (HumidityTemperature, error), initErr error) {
@@ -261,20 +262,26 @@ func GetTemperatureHumidityReader(ctx context.Context) (res func(ctx context.Con
 	defer func() {
 		log.Printf("Time passed to Init getDhtReader done: %v", time.Since(timeNow))
 	}()
-	if initErr = dht.HostInit(); initErr != nil {
+
+	// 1. Initialize the GPIO host
+	err := dht.HostInit()
+	if err != nil {
 		return func(ctx context.Context) (HumidityTemperature, error) {
-			return HumidityTemperature{}, initErr
-		}, initErr
+			return HumidityTemperature{}, err
+		}, err
 	}
-	sensor, initErr := dht.NewDHT(CNF.DhtPinName, dht.Celsius, CNF.DhtSensorType)
-	if initErr != nil {
+
+	// 2. Create a new DHT22 reader on GPIO 19
+	// Options: dht.Celsius or dht.Fahrenheit
+	sensor, err := dht.NewDHT(fmt.Sprintf("GPIO%d", CNF.DhtPinName), dht.Celsius, "dht22")
+	if err != nil {
 		return func(ctx context.Context) (HumidityTemperature, error) {
-			return HumidityTemperature{}, initErr
-		}, initErr
+			return HumidityTemperature{}, err
+		}, err
 	}
 
 	var (
-		temp, hu float64
+		temp, hu float32
 		lastErr  error
 		mu       sync.RWMutex
 	)
@@ -287,19 +294,20 @@ func GetTemperatureHumidityReader(ctx context.Context) (res func(ctx context.Con
 			default:
 
 			}
-			h, t, err := sensor.Read()
+			h, t, err := sensor.ReadRetry(3)
 			if err != nil {
 				mu.Lock()
 				lastErr = err
 				mu.Unlock()
+				time.Sleep(time.Second * 3)
 				continue
 			}
 			mu.Lock()
 			lastErr = nil
-			temp = t
-			hu = h
+			temp = float32(t)
+			hu = float32(h)
 			mu.Unlock()
-			time.Sleep(time.Second * 2)
+			time.Sleep(time.Second * 3)
 
 		}
 
@@ -469,17 +477,15 @@ type GPSFix struct {
 	HasFix     bool
 }
 
-func GetGPSReader() (
+func GetGPSReader(ctx context.Context) (
 	func(ctx context.Context) (GPSFix, error),
 	func(),
 	error,
 ) {
 	log.Println("Init GetGPSReader...")
-	timeNow := time.Now()
-	defer func() {
-		log.Printf("Time passed to init GetGPSReader  done: %v", time.Since(timeNow))
-	}()
+
 	mode := &serial.Mode{BaudRate: 9600}
+
 	port, err := serial.Open(CNF.GPSPortName, mode)
 	if err != nil {
 		port, err = serial.Open(CNF.GPSPortNameAlt, mode)
@@ -487,58 +493,202 @@ func GetGPSReader() (
 			return nil, func() {}, err
 		}
 	}
-	br := bufio.NewReader(port)
+	err = port.SetReadTimeout(time.Second)
+	if err != nil {
+		return nil, nil, err
+	}
 
-	reader := func(ctx context.Context) (GPSFix, error) {
-		log.Println("Read GetGPSReader...")
-		timeNow = time.Now()
-		defer func() {
-			log.Printf("Time passed to Read GetGPSReader  done: %v", time.Since(timeNow))
-		}()
-		var latest GPSFix
-		deadline := time.Now().Add(2 * time.Second)
-		for i := 0; i < 50; i++ {
-			if time.Now().After(deadline) {
-				break
-			}
+	var mu sync.RWMutex
+	var lastFix GPSFix
+	var lastErr error
+
+	// Background reader goroutine
+	go func() {
+		defer log.Println("GPS reader stopped")
+
+		backoff := time.Second * 2
+
+		for {
 			select {
 			case <-ctx.Done():
-				return GPSFix{}, ctx.Err()
+				return
 			default:
 			}
+
+			br := bufio.NewReader(port)
+
 			line, err := br.ReadString('\n')
 			if err != nil {
-				return GPSFix{}, err
+				log.Printf("GPS read error: %v", err)
+
+				mu.Lock()
+				lastErr = err
+				mu.Unlock()
+
+				// 🔴 Pause before retry
+				time.Sleep(backoff)
+				continue
 			}
-			s, err := nmea.Parse(line)
+
+			msg, err := nmea.Parse(line)
 			if err != nil {
 				continue
 			}
-			switch v := s.(type) {
+
+			var fix GPSFix
+
+			switch v := msg.(type) {
 			case nmea.RMC:
 				if v.Validity == "A" {
-					latest.Latitude = v.Latitude
-					latest.Longitude = v.Longitude
-					latest.HasFix = true
+					fix.Latitude = v.Latitude
+					fix.Longitude = v.Longitude
+					fix.HasFix = true
 				}
+
 			case nmea.GGA:
-				latest.Latitude = v.Latitude
-				latest.Longitude = v.Longitude
-				latest.FixQuality = v.FixQuality
-				latest.Satellites = int(v.NumSatellites)
-				latest.AltitudeM = v.Altitude
+				fix.Latitude = v.Latitude
+				fix.Longitude = v.Longitude
+				fix.FixQuality = v.FixQuality
+				fix.Satellites = int(v.NumSatellites)
+				fix.AltitudeM = v.Altitude
 				if v.FixQuality != "0" {
-					latest.HasFix = true
+					fix.HasFix = true
 				}
 			}
-			if latest.HasFix && latest.Latitude != 0 && latest.Longitude != 0 {
-				return latest, nil
+
+			if fix.HasFix {
+				mu.Lock()
+				lastFix = fix
+				lastErr = nil
+				mu.Unlock()
 			}
 		}
-		return latest, nil
+	}()
+
+	reader := func(ctx context.Context) (GPSFix, error) {
+		mu.RLock()
+		defer mu.RUnlock()
+
+		if lastErr != nil {
+			return GPSFix{}, lastErr
+		}
+
+		return lastFix, nil
 	}
-	closer := func() { _ = port.Close() }
+
+	closer := func() {
+		_ = port.Close()
+	}
+
 	return reader, closer, nil
+}
+
+func GetGPSReaderPassive(ctx context.Context) (
+	func(ctx context.Context) (GPSFix, error),
+	func(),
+	error,
+) {
+	log.Println("Init GetGPSReader (AT Command Mode)...")
+
+	mode := &serial.Mode{BaudRate: 9600}
+	port, err := serial.Open(CNF.GPSPortNameAlt, mode)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var mu sync.RWMutex
+	var lastFix GPSFix
+	var lastErr error
+
+	// Helper to send command and get response
+	queryModem := func(cmd string) (string, error) {
+		_, err := port.Write([]byte(cmd + "\r\n"))
+		if err != nil {
+			return "", err
+		}
+
+		var response string
+		scanner := bufio.NewScanner(port)
+		for scanner.Scan() {
+			line := scanner.Text()
+			response += line + "\n"
+			if strings.Contains(line, "OK") || strings.Contains(line, "ERROR") {
+				break
+			}
+		}
+		return response, scanner.Err()
+	}
+
+	// Background Polling Goroutine
+	go func() {
+		defer log.Println("GPS reader stopped")
+
+		// 1. Initial Unlock
+		queryModem("AT!ENTERCND=\"A710\"")
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+
+			var fix GPSFix
+
+			// 2. Get Location
+			locResp, err := queryModem("AT!GPSLOC?")
+			if err == nil && strings.Contains(locResp, "Lat:") {
+				// Parse DMS: Lat: 43 Deg 42 Min 21.50 Sec N
+				// You can use regex here or manual split
+				fix.Latitude = parseDMS(locResp, "Lat")
+				fix.Longitude = parseDMS(locResp, "Lon")
+				fix.HasFix = true
+			}
+
+			// 3. Get Satellite Stats (Antenna Strength)
+			satResp, _ := queryModem("AT!GPSSATINFO?")
+			// Simple count of occurrences of "SV:"
+			fix.Satellites = strings.Count(satResp, "SV:")
+
+			mu.Lock()
+			lastFix = fix
+			lastErr = nil
+			mu.Unlock()
+
+			// 4. Poll interval (e.g., 5 seconds)
+			time.Sleep(3 * time.Second)
+		}
+	}()
+
+	reader := func(ctx context.Context) (GPSFix, error) {
+		mu.RLock()
+		defer mu.RUnlock()
+		return lastFix, lastErr
+	}
+
+	closer := func() { _ = port.Close() }
+
+	return reader, closer, nil
+}
+
+// Simple parser for the DMS format returned by MC7700
+func parseDMS(resp, prefix string) float64 {
+	re := regexp.MustCompile(prefix + `: (\d+) Deg (\d+) Min ([\d.]+) Sec ([NSEW])`)
+	match := re.FindStringSubmatch(resp)
+	if len(match) < 5 {
+		return 0
+	}
+
+	deg, _ := strconv.ParseFloat(match[1], 64)
+	min, _ := strconv.ParseFloat(match[2], 64)
+	sec, _ := strconv.ParseFloat(match[3], 64)
+	dir := match[4]
+
+	dd := deg + (min / 60) + (sec / 3600)
+	if dir == "S" || dir == "W" {
+		dd = dd * -1
+	}
+	return dd
 }
 
 /* ------------------- System & Network ------------------- */
@@ -896,8 +1046,8 @@ type LogLine struct {
 }
 
 type DHTReading struct {
-	HumidityPct float64 `json:"humidity_pct"`
-	TempC       float64 `json:"temp_c"`
+	HumidityPct float32 `json:"humidity_pct"`
+	TempC       float32 `json:"temp_c"`
 }
 
 //type PMReading struct {
@@ -995,19 +1145,8 @@ func initLED() {
 	if err != nil {
 		log.Fatalf("failed to open gpiochip: %v", err)
 	}
-	pinStr := strings.ToUpper(strings.TrimSpace(CNF.LedPinName))
-	pin := int(17)
-	if strings.HasPrefix(pinStr, "GPIO") {
-		numStr := strings.TrimPrefix(pinStr, "GPIO")
-		pinTemp, err := strconv.Atoi(numStr)
-		if err != nil {
-			log.Println("failed to parse GPIO pin for LED:", numStr)
-		} else {
-			pin = pinTemp
-		}
-	}
 
-	line, err := chip.RequestLine(pin, gpiocdev.AsOutput(0)) // GPIO17 (pin 11)
+	line, err := chip.RequestLine(CNF.LedPinName, gpiocdev.AsOutput(0)) // GPIO17 (pin 11)
 	if err != nil {
 		log.Fatalf("failed to request GPIO17: %v", err)
 	}

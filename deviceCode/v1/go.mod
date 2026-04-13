@@ -1,4 +1,4 @@
-module devicecode
+module deviceCode
 
 go 1.26.2
 

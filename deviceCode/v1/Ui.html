@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pi Telemetry Dashboard</title>
+
+    <link
+            href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+            rel="stylesheet"
+    />
+    <link
+            rel="stylesheet"
+            href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+            crossorigin=""
+    />
+
+    <style>
+        :root {
+            --map-height: 360px;
+        }
+        body {
+            background: #f6f8fb;
+        }
+        .navbar-brand small {
+            display: block;
+            font-size: 0.75rem;
+            color: rgba(255,255,255,.8);
+            line-height: 1.1;
+        }
+        #map {
+            height: var(--map-height);
+            border-radius: 1rem;
+        }
+        .card {
+            border: 0;
+            border-radius: 1rem;
+            box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+        }
+        .stat-label {
+            font-size: .78rem;
+            color: #6b7280;
+            text-transform: uppercase;
+            letter-spacing: .04em;
+        }
+        .stat-value {
+            font-weight: 700;
+            font-size: 1.05rem;
+        }
+        .table thead th {
+            white-space: nowrap;
+            font-size: .8rem;
+        }
+        .table tbody td {
+            vertical-align: middle;
+            font-size: .92rem;
+        }
+        .mono {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: .85rem;
+        }
+        .small-badge {
+            font-size: .72rem;
+        }
+        .leaflet-container {
+            background: #e9eef5;
+        }
+    </style>
+</head>
+<body>
+<nav class="navbar navbar-dark bg-dark">
+    <div class="container-fluid px-4">
+      <span class="navbar-brand mb-0 h1">
+        Pi Telemetry Dashboard
+        <small>Live map + last 10 rows from Google Sheets</small>
+      </span>
+        <span class="badge text-bg-light" id="refreshBadge">Starting…</span>
+    </div>
+</nav>
+
+<main class="container py-4">
+    <div class="alert alert-warning d-none" id="warningBox"></div>
+    <div class="alert alert-danger d-none" id="errorBox"></div>
+
+    <div class="row g-4">
+        <div class="col-12">
+            <div class="card p-3 p-md-4">
+                <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-3">
+                    <div>
+                        <h3 class="mb-1">Latest location</h3>
+                        <div class="text-secondary" id="latestSummary">Waiting for data…</div>
+                    </div>
+                    <div class="text-end">
+                        <div class="stat-label">Data status</div>
+                        <div class="stat-value" id="dataStatus">Loading…</div>
+                    </div>
+                </div>
+                <div id="map"></div>
+            </div>
+        </div>
+
+        <div class="col-12">
+            <div class="row g-3">
+                <div class="col-6 col-md-3">
+                    <div class="card p-3 h-100">
+                        <div class="stat-label">Last update</div>
+                        <div class="stat-value" id="statTs">—</div>
+                    </div>
+                </div>
+                <div class="col-6 col-md-3">
+                    <div class="card p-3 h-100">
+                        <div class="stat-label">Temperature</div>
+                        <div class="stat-value" id="statTemp">—</div>
+                    </div>
+                </div>
+                <div class="col-6 col-md-3">
+                    <div class="card p-3 h-100">
+                        <div class="stat-label">Humidity</div>
+                        <div class="stat-value" id="statHumidity">—</div>
+                    </div>
+                </div>
+                <div class="col-6 col-md-3">
+                    <div class="card p-3 h-100">
+                        <div class="stat-label">PM2.5</div>
+                        <div class="stat-value" id="statPM25">—</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-12">
+            <div class="card p-3 p-md-4">
+                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+                    <div>
+                        <h4 class="mb-1">Last 10 rows</h4>
+                        <div class="text-secondary">Parsed from the JSON payload stored in the Google Form response sheet.</div>
+                    </div>
+                    <div class="text-secondary small" id="tableMeta">—</div>
+                </div>
+
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead class="table-light">
+                        <tr>
+                            <th>Time</th>
+                            <th>GPS</th>
+                            <th>Temp</th>
+                            <th>Humidity</th>
+                            <th>PM2.5</th>
+                            <th>CPU Temp</th>
+                            <th>Public IP</th>
+                            <th>Errors</th>
+                            <th>Raw status</th>
+                        </tr>
+                        </thead>
+                        <tbody id="rowsTable">
+                        <tr>
+                            <td colspan="9" class="text-center text-secondary py-4">Loading data…</td>
+                        </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script>
+    const CONFIG = {
+        // Fill these from your Raspberry Pi config.yaml / Google Sheet
+        spreadsheetId: '1jEug3hoUVYYNFci3bpt8H4chWXRY08nrXAIawHUN0VA',
+        sheetName: 'Form Responses 1',
+
+        // Your JSON payload column.
+        // The code will try these first, then fall back to scanning the whole row.
+        payloadColumnLetter: 'B',
+        payloadColumnHeader: 'q1',
+
+        pollMs: 5000,
+        rowFetchLimit: 50,
+        fallbackCenter: [43.6532, -79.3832],
+        fallbackZoom: 10,
+        mapZoomOnFix: 14
+    };
+
+    const state = {
+        map: null,
+        marker: null,
+        circle: null,
+        requestCounter: 0,
+        timer: null,
+        lastSuccessfulFetchAt: null,
+        parsedRows: [],
+        invalidRows: []
+    };
+
+    const el = (id) => document.getElementById(id);
+
+    function fmt(value, suffix = '') {
+        return value === null || value === undefined || value === '' || Number.isNaN(value)
+            ? '—'
+            : `${value}${suffix}`;
+    }
+
+    function fmtNum(value, digits = 2, suffix = '') {
+        return typeof value === 'number' && Number.isFinite(value)
+            ? `${value.toFixed(digits)}${suffix}`
+            : '—';
+    }
+
+    function fmtDate(iso) {
+        if (!iso) return '—';
+        const d = new Date(iso);
+        return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+    }
+
+    function escapeHtml(str) {
+        return String(str)
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;')
+            .replaceAll("'", '&#39;');
+    }
+
+    function setWarning(msg = '') {
+        const box = el('warningBox');
+        box.classList.toggle('d-none', !msg);
+        box.innerHTML = msg;
+    }
+
+    function setError(msg = '') {
+        const box = el('errorBox');
+        box.classList.toggle('d-none', !msg);
+        box.textContent = msg;
+    }
+
+    function initMap() {
+        state.map = L.map('map', { zoomControl: true }).setView(CONFIG.fallbackCenter, CONFIG.fallbackZoom);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19,
+            attribution: '&copy; OpenStreetMap contributors'
+        }).addTo(state.map);
+    }
+
+    function normalizeRecord(obj, sourceRowIndex, rawJson) {
+        const record = {
+            sourceRowIndex,
+            rawJson,
+            ts: typeof obj?.ts === 'string' ? obj.ts : null,
+            dht: obj?.dht ?? null,
+            pm: obj?.pm ?? null,
+            gps: obj?.gps ?? null,
+            net: obj?.net ?? null,
+            sys: obj?.sys ?? null,
+            power: obj?.power ?? null,
+            errors: Array.isArray(obj?.errors) ? obj.errors : []
+        };
+
+        const lat = Number(record.gps?.lat);
+        const lon = Number(record.gps?.lon);
+        const hasFix = record.gps?.has_fix === true;
+        const validCoords = Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+
+        record.location = {
+            hasFix,
+            lat: validCoords ? lat : null,
+            lon: validCoords ? lon : null,
+            valid: hasFix && validCoords,
+            reason: !record.gps
+                ? 'No gps object'
+                : !hasFix
+                    ? 'GPS has no fix'
+                    : !validCoords
+                        ? 'Invalid lat/lon'
+                        : null
+        };
+
+        record.sortTime = record.ts && !Number.isNaN(new Date(record.ts).getTime())
+            ? new Date(record.ts).getTime()
+            : 0;
+
+        return record;
+    }
+
+    function columnLetterToIndex(letter) {
+        const clean = String(letter || '').trim().toUpperCase();
+        if (!clean) return -1;
+        let result = 0;
+        for (let i = 0; i < clean.length; i++) {
+            const code = clean.charCodeAt(i);
+            if (code < 65 || code > 90) return -1;
+            result = result * 26 + (code - 64);
+        }
+        return result - 1;
+    }
+
+    function tryParsePayloadCell(cell) {
+        if (cell == null) return null;
+        const text = String(cell).trim();
+        if (!text.startsWith('{') || !text.endsWith('}')) return null;
+        try {
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === 'object' && ('ts' in parsed || 'gps' in parsed || 'pm' in parsed || 'sys' in parsed)) {
+                return { raw: text, parsed };
+            }
+        } catch (_) {
+            return { raw: text, parseError: true };
+        }
+        return null;
+    }
+
+    function findJsonCell(rowCells, headers = []) {
+        const preferredIndexes = [];
+
+        const colIndex = columnLetterToIndex(CONFIG.payloadColumnLetter);
+        if (colIndex >= 0) preferredIndexes.push(colIndex);
+
+        if (CONFIG.payloadColumnHeader) {
+            const headerIndex = headers.findIndex(h => String(h || '').trim().toLowerCase() === String(CONFIG.payloadColumnHeader).trim().toLowerCase());
+            if (headerIndex >= 0 && !preferredIndexes.includes(headerIndex)) preferredIndexes.push(headerIndex);
+        }
+
+        for (const idx of preferredIndexes) {
+            if (idx < rowCells.length) {
+                const hit = tryParsePayloadCell(rowCells[idx]);
+                if (hit && !hit.parseError) return { ...hit, usedIndex: idx, preferred: true };
+                if (hit && hit.parseError) return { usedIndex: idx, preferred: true, brokenJson: true, raw: String(rowCells[idx] ?? '') };
+            }
+        }
+
+        for (let i = 0; i < rowCells.length; i++) {
+            if (preferredIndexes.includes(i)) continue;
+            const hit = tryParsePayloadCell(rowCells[i]);
+            if (hit && !hit.parseError) return { ...hit, usedIndex: i, preferred: false };
+        }
+
+        return null;
+    }
+
+    function parseGvizResponse(text) {
+        const start = text.indexOf('{');
+        const end = text.lastIndexOf('}');
+        if (start === -1 || end === -1 || end <= start) {
+            throw new Error('Could not extract JSON from Google Visualization response.');
+        }
+        return JSON.parse(text.slice(start, end + 1));
+    }
+
+    async function fetchSheetRows() {
+        if (!CONFIG.spreadsheetId || !CONFIG.sheetName) {
+            throw new Error('Missing spreadsheetId or sheetName in CONFIG.');
+        }
+
+        const query = encodeURIComponent(`select * order by A desc limit ${CONFIG.rowFetchLimit}`);
+        const url = `https://docs.google.com/spreadsheets/d/${CONFIG.spreadsheetId}/gviz/tq?sheet=${encodeURIComponent(CONFIG.sheetName)}&tq=${query}`;
+
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) {
+            throw new Error(`Sheet request failed with HTTP ${res.status}. Make sure the sheet is published or readable.`);
+        }
+
+        const text = await res.text();
+        const gviz = parseGvizResponse(text);
+        const rows = gviz?.table?.rows ?? [];
+        const headers = (gviz?.table?.cols ?? []).map(c => c?.label || c?.id || '');
+
+        return {
+            headers,
+            rows: rows.map((row, idx) => {
+                const cells = (row.c || []).map(cell => cell?.v ?? null);
+                return { index: idx + 2, cells };
+            })
+        };
+    }
+
+    function parseRows(sheetData) {
+
+        const parsedRows = [];
+        const invalidRows = [];
+        const rawRows = sheetData?.rows || [];
+        for (const row of rawRows) {
+            const payloadCell = row.cells?.[1];
+            const raw = String(payloadCell ?? '').trim();
+
+            if (!raw) {
+                invalidRows.push({
+                    sourceRowIndex: row.index,
+                    reason: 'row.cells[1] is empty.',
+                    sample: ''
+                });
+                continue;
+            }
+
+            let parsed;
+            try {
+                parsed = JSON.parse(raw);
+            } catch (err) {
+                invalidRows.push({
+                    sourceRowIndex: row.index,
+                    reason: `row.cells[1] contains invalid JSON: ${err.message}`,
+                    sample: raw.slice(0, 180)
+                });
+                continue;
+            }
+
+            try {
+                parsedRows.push(normalizeRecord(parsed, row.index, raw));
+            } catch (err) {
+                invalidRows.push({
+                    sourceRowIndex: row.index,
+                    reason: `JSON normalization failed: ${err.message}`,
+                    sample: raw.slice(0, 180)
+                });
+            }
+        }
+
+        parsedRows.sort((a, b) => b.sortTime - a.sortTime || b.sourceRowIndex - a.sourceRowIndex);
+
+        return { parsedRows, invalidRows };
+    }
+    function latestValidLocation(records) {
+        return records.find(r => r.location.valid) || null;
+    }
+
+    function renderMap(record) {
+        if (!record) {
+            el('latestSummary').textContent = 'No valid GPS fix found in the latest rows.';
+            el('dataStatus').textContent = 'No map fix';
+            return;
+        }
+
+        const { lat, lon } = record.location;
+        const popup = `
+        <div>
+          <strong>Latest valid GPS</strong><br>
+          ${escapeHtml(fmtDate(record.ts))}<br>
+          Lat: ${lat.toFixed(6)}<br>
+          Lon: ${lon.toFixed(6)}<br>
+          Sats: ${escapeHtml(fmt(record.gps?.sats))}<br>
+          Fix: ${escapeHtml(fmt(record.gps?.fix_quality))}
+        </div>
+      `;
+
+        if (!state.marker) {
+            state.marker = L.marker([lat, lon]).addTo(state.map);
+        } else {
+            state.marker.setLatLng([lat, lon]);
+        }
+
+        state.marker.bindPopup(popup);
+        state.map.setView([lat, lon], CONFIG.mapZoomOnFix);
+
+        el('latestSummary').textContent = `${fmtDate(record.ts)} • ${lat.toFixed(6)}, ${lon.toFixed(6)} • ${record.gps?.sats ?? '—'} satellites`;
+        el('dataStatus').textContent = 'Live data OK';
+    }
+
+    function renderStats(latest) {
+        el('statTs').textContent = latest ? fmtDate(latest.ts) : '—';
+        el('statTemp').textContent = latest ? fmtNum(Number(latest.dht?.temp_c), 1, ' °C') : '—';
+        el('statHumidity').textContent = latest ? fmtNum(Number(latest.dht?.humidity_pct), 1, ' %') : '—';
+        el('statPM25').textContent = latest && latest.pm?.PM2_5_ATM !== undefined ? `${latest.pm.PM2_5_ATM} µg/m³` : '—';
+    }
+
+    function gpsCell(record) {
+        if (!record.gps) return '<span class="badge text-bg-secondary small-badge">No GPS</span>';
+        if (!record.gps.has_fix) return '<span class="badge text-bg-warning small-badge">No fix</span>';
+        if (!record.location.valid) return '<span class="badge text-bg-danger small-badge">Bad coords</span>';
+        return `<span class="mono">${record.location.lat.toFixed(5)}, ${record.location.lon.toFixed(5)}</span>`;
+    }
+
+    function rowStatusCell(record) {
+        const parts = [];
+        if (record.location.valid) parts.push('<span class="badge text-bg-success small-badge me-1">GPS OK</span>');
+        else parts.push(`<span class="badge text-bg-secondary small-badge me-1">${escapeHtml(record.location.reason || 'GPS unknown')}</span>`);
+        if (record.errors.length) parts.push('<span class="badge text-bg-danger small-badge">Sensor errors</span>');
+        else parts.push('<span class="badge text-bg-success small-badge">JSON OK</span>');
+        return parts.join('');
+    }
+
+    function renderTable(records) {
+        const tbody = el('rowsTable');
+        const top10 = records.slice(0, 10);
+
+        if (!top10.length) {
+            tbody.innerHTML = '<tr><td colspan="9" class="text-center text-secondary py-4">No valid JSON rows found.</td></tr>';
+            return;
+        }
+
+        tbody.innerHTML = top10.map(r => `
+        <tr>
+          <td>${escapeHtml(fmtDate(r.ts))}</td>
+          <td>${gpsCell(r)}</td>
+          <td>${escapeHtml(fmtNum(Number(r.dht?.temp_c), 1, ' °C'))}</td>
+          <td>${escapeHtml(fmtNum(Number(r.dht?.humidity_pct), 1, ' %'))}</td>
+          <td>${escapeHtml(r.pm?.PM2_5_ATM ?? '—')}</td>
+          <td>${escapeHtml(fmtNum(Number(r.sys?.cpu_temp_c), 1, ' °C'))}</td>
+          <td class="mono">${escapeHtml(r.net?.public_ip || '—')}</td>
+          <td>${r.errors.length ? `<span class="text-danger">${escapeHtml(r.errors.join(' | '))}</span>` : '<span class="text-success">None</span>'}</td>
+          <td>${rowStatusCell(r)}</td>
+        </tr>
+      `).join('');
+    }
+
+    function renderMeta(parsedRows, invalidRows) {
+        el('tableMeta').textContent = `${parsedRows.length} parsed row(s), ${invalidRows.length} invalid row(s)`;
+        if (!invalidRows.length) {
+            setWarning('');
+            return;
+        }
+
+        const firstFew = invalidRows.slice(0, 3)
+            .map(r => `Row ${r.sourceRowIndex}: ${escapeHtml(r.reason)}`)
+            .join('<br>');
+
+        setWarning(`Some rows were skipped.<br>${firstFew}`);
+    }
+
+    async function refresh() {
+        const startedAt = new Date();
+        el('refreshBadge').textContent = 'Refreshing…';
+        setError('');
+
+        try {
+            const sheetData = await fetchSheetRows();
+            const { parsedRows, invalidRows } = parseRows(sheetData);
+            state.parsedRows = parsedRows;
+            state.invalidRows = invalidRows;
+            state.lastSuccessfulFetchAt = new Date();
+
+            const latest = parsedRows[0] || null;
+            const latestMapPoint = latestValidLocation(parsedRows);
+
+            renderStats(latest);
+            renderMap(latestMapPoint);
+            renderTable(parsedRows);
+            renderMeta(parsedRows, invalidRows);
+
+            const tookMs = new Date() - startedAt;
+            el('refreshBadge').textContent = `Updated ${state.lastSuccessfulFetchAt.toLocaleTimeString()} • ${tookMs} ms`;
+        } catch (err) {
+            console.error(err);
+            el('refreshBadge').textContent = 'Refresh failed';
+            setError(err.message || String(err));
+        }
+    }
+
+    function startPolling() {
+        refresh();
+        state.timer = setInterval(refresh, CONFIG.pollMs);
+    }
+
+    initMap();
+    startPolling();
+</script>
+</body>
+</html>
