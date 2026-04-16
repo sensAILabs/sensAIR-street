@@ -505,7 +505,11 @@ func GetGPSReaderPassive(ctx context.Context) (
 		for scanner.Scan() {
 			line := scanner.Text()
 			response += line + "\n"
-			if strings.Contains(line, "OK") || strings.Contains(line, "ERROR") {
+			if strings.Contains(line, "OK") {
+				break
+			}
+			if strings.Contains(line, "ERROR") {
+				log.Println("ERROR GPS:", line)
 				break
 			}
 		}
@@ -517,7 +521,9 @@ func GetGPSReaderPassive(ctx context.Context) (
 		defer log.Println("GPS reader stopped")
 
 		// 1. Initial Unlock
-		queryModem("AT!ENTERCND=\"A710\"")
+		if _, err := queryModem("AT!ENTERCND=\"A710\""); err != nil {
+			log.Println("GPS reader ENTERCND stopped,Error")
+		}
 
 		for {
 			select {
@@ -536,10 +542,15 @@ func GetGPSReaderPassive(ctx context.Context) (
 				fix.Latitude = parseDMS(locResp, "Lat")
 				fix.Longitude = parseDMS(locResp, "Lon")
 				fix.HasFix = true
+			} else {
+				log.Println("Error on LOC", err, locResp)
 			}
 
 			// 3. Get Satellite Stats (Antenna Strength)
-			satResp, _ := queryModem("AT!GPSSATINFO?")
+			satResp, err := queryModem("AT!GPSSATINFO?")
+			if err != nil {
+				log.Println("Error on GPSSATINFO", err, satResp)
+			}
 			// Simple count of occurrences of "SV:"
 			fix.Satellites = strings.Count(satResp, "SV:")
 
