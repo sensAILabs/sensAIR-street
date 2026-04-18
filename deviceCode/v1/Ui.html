@@ -1,181 +1,514 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-bs-theme="light">
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Pi Telemetry Dashboard</title>
+    <title>SensAI PONYO Polar Research Station</title>
 
-    <link
-            href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
-            rel="stylesheet"
-    />
-    <link
-            rel="stylesheet"
-            href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-            crossorigin=""
-    />
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
 
     <style>
         :root {
-            --map-height: 360px;
+            --map-height: 520px;
+            --ice-0: #eaf7ff;
+            --ice-1: #f7fbff;
+            --navy: #071827;
+            --blue: #1a9cff;
+            --cyan: #00c2d8;
+            --green: #16b981;
+            --muted: #65768a;
+            --line: rgba(28, 91, 135, .16);
+            --shadow: 0 24px 80px rgba(9, 35, 56, .16);
         }
+
+        * { box-sizing: border-box; }
+
         body {
-            background: #f6f8fb;
+            min-height: 100vh;
+            margin: 0;
+            color: var(--navy);
+            background:
+                    radial-gradient(circle at 12% 10%, rgba(0, 194, 216, .24), transparent 32rem),
+                    radial-gradient(circle at 86% 4%, rgba(26, 156, 255, .18), transparent 30rem),
+                    linear-gradient(145deg, #102f49 0%, #dff5ff 38%, #f7fbff 100%);
+            font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            overflow-x: hidden;
         }
-        .navbar-brand small {
-            display: block;
-            font-size: 0.75rem;
-            color: rgba(255,255,255,.8);
+
+        body::before {
+            content: "";
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            background-image:
+                    linear-gradient(rgba(255,255,255,.36) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(255,255,255,.32) 1px, transparent 1px);
+            background-size: 56px 56px;
+            mask-image: linear-gradient(to bottom, rgba(0,0,0,.65), transparent 80%);
+        }
+
+        .app-shell { position: relative; z-index: 1; }
+
+        .topbar {
+            border-bottom: 1px solid rgba(255,255,255,.32);
+            background: linear-gradient(90deg, rgba(7,24,39,.9), rgba(14,43,66,.72));
+            color: white;
+            backdrop-filter: blur(18px);
+            box-shadow: 0 18px 70px rgba(4, 19, 32, .25);
+        }
+
+        .brand-kicker {
+            font-size: .68rem;
+            letter-spacing: .22em;
+            text-transform: uppercase;
+            color: #a6f4ff;
+            font-weight: 800;
+        }
+
+        .brand-title {
+            margin: 0;
+            font-size: clamp(1.25rem, 2.7vw, 2.2rem);
+            font-weight: 900;
+            letter-spacing: -.03em;
+        }
+
+        .refresh-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: .55rem;
+            padding: .62rem .9rem;
+            border-radius: 999px;
+            background: rgba(255,255,255,.13);
+            border: 1px solid rgba(255,255,255,.25);
+            color: white;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: .78rem;
+            white-space: nowrap;
+        }
+
+        .pulse-dot {
+            width: .55rem;
+            height: .55rem;
+            border-radius: 999px;
+            background: #31f7b7;
+            box-shadow: 0 0 0 .35rem rgba(49,247,183,.14), 0 0 18px rgba(49,247,183,.8);
+        }
+
+        .station-grid {
+            display: grid;
+            grid-template-columns: minmax(0, 1.42fr) minmax(360px, .58fr);
+            gap: 1rem;
+        }
+
+        .secondary-grid {
+            display: grid;
+            grid-template-columns: .86fr 1.14fr;
+            gap: 1rem;
+        }
+
+        @media (max-width: 1199.98px) {
+            .station-grid, .secondary-grid { grid-template-columns: 1fr; }
+            :root { --map-height: 430px; }
+        }
+
+        .ice-panel {
+            position: relative;
+            overflow: hidden;
+            border: 1px solid rgba(255,255,255,.62);
+            border-radius: 1.65rem;
+            background:
+                    linear-gradient(145deg, rgba(255,255,255,.86), rgba(255,255,255,.58)),
+                    linear-gradient(145deg, rgba(210,241,255,.72), rgba(255,255,255,.2));
+            box-shadow: var(--shadow), inset 0 1px 0 rgba(255,255,255,.88);
+            backdrop-filter: blur(18px);
+        }
+
+        .ice-panel.dark {
+            color: white;
+            border-color: rgba(180, 235, 255, .2);
+            background:
+                    radial-gradient(circle at 16% 0%, rgba(0,194,216,.22), transparent 28rem),
+                    linear-gradient(155deg, rgba(5,20,33,.96), rgba(13,52,79,.88));
+            box-shadow: 0 24px 80px rgba(4, 18, 31, .26), inset 0 1px 0 rgba(255,255,255,.08);
+        }
+
+        .panel-label {
+            color: var(--blue);
+            font-size: .68rem;
+            font-weight: 900;
+            letter-spacing: .18em;
+            text-transform: uppercase;
+        }
+
+        .dark .panel-label { color: #9beeff; }
+
+        .panel-title {
+            font-weight: 900;
+            letter-spacing: -.03em;
+            margin: .15rem 0 0;
+        }
+
+        .panel-subtitle { color: var(--muted); margin: .3rem 0 0; }
+        .dark .panel-subtitle { color: rgba(226, 246, 255, .68); }
+
+        .map-shell {
+            position: relative;
+            border-radius: 1.25rem;
+            overflow: hidden;
+            border: 1px solid rgba(28, 91, 135, .14);
+            background: white;
+            box-shadow: inset 0 0 0 1px rgba(255,255,255,.8), 0 18px 42px rgba(10, 45, 75, .12);
+        }
+
+        #map { height: var(--map-height); background: #fff; }
+        .leaflet-container { background: #fff !important; color: #172033; }
+        .leaflet-popup-content-wrapper, .leaflet-popup-tip { background: #fff; color: #172033; }
+
+        .map-chip {
+            position: absolute;
+            left: 1rem;
+            bottom: 1rem;
+            z-index: 500;
+            display: inline-flex;
+            align-items: center;
+            gap: .5rem;
+            padding: .58rem .8rem;
+            border-radius: 999px;
+            background: rgba(255,255,255,.9);
+            border: 1px solid rgba(28,91,135,.15);
+            box-shadow: 0 16px 34px rgba(12,44,74,.16);
+            backdrop-filter: blur(14px);
+            font-size: .82rem;
+            font-weight: 800;
+        }
+
+        .status-value {
+            font-size: clamp(1.05rem, 2vw, 1.5rem);
+            font-weight: 900;
+            letter-spacing: -.02em;
+        }
+
+        .stat-label {
+            color: var(--muted);
+            font-size: .67rem;
+            font-weight: 900;
+            letter-spacing: .14em;
+            text-transform: uppercase;
+        }
+
+        .dark .stat-label { color: rgba(226,246,255,.62); }
+
+        .stat-value {
+            color: var(--navy);
+            font-weight: 900;
+            font-size: clamp(1.05rem, 2vw, 1.45rem);
+            letter-spacing: -.025em;
             line-height: 1.1;
         }
-        #map {
-            height: var(--map-height);
-            border-radius: 1rem;
+
+        .dark .stat-value { color: white; }
+
+        .metric-stack { display: grid; gap: .85rem; }
+
+        .metric-card {
+            position: relative;
+            min-height: 116px;
+            padding: 1rem;
+            border-radius: 1.25rem;
+            border: 1px solid rgba(28,91,135,.12);
+            background: rgba(255,255,255,.7);
+            box-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 14px 30px rgba(10, 45, 75, .08);
+            overflow: hidden;
         }
-        .card {
-            border: 0;
-            border-radius: 1rem;
-            box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+
+        .metric-card::after {
+            content: "";
+            position: absolute;
+            left: 1rem;
+            right: 1rem;
+            bottom: .85rem;
+            height: 6px;
+            border-radius: 999px;
+            background:
+                    linear-gradient(90deg, var(--cyan), var(--blue)) left / var(--metric-fill, 0%) 100% no-repeat,
+                    rgba(28,91,135,.11);
         }
-        .stat-label {
+
+        .metric-icon {
+            display: grid;
+            place-items: center;
+            width: 2.55rem;
+            height: 2.55rem;
+            border-radius: .9rem;
+            color: #063a52;
+            background: linear-gradient(145deg, #ffffff, #d8f3ff);
+            border: 1px solid rgba(28,91,135,.12);
+            box-shadow: 0 12px 28px rgba(10,45,75,.12);
+            font-weight: 900;
+        }
+
+        .mini-readout {
+            padding: .9rem;
+            border-radius: 1rem;
+            background: rgba(255,255,255,.08);
+            border: 1px solid rgba(255,255,255,.12);
+        }
+
+        .telemetry-strip {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: .75rem;
+        }
+
+        .constellation-wrap {
+            display: grid;
+            place-items: center;
+            padding: .75rem 0 1.1rem;
+        }
+
+        .radar {
+            position: relative;
+            width: min(100%, 330px);
+            aspect-ratio: 1;
+            border-radius: 50%;
+            background:
+                    radial-gradient(circle at center, rgba(255,255,255,.12) 0 2px, transparent 3px),
+                    radial-gradient(circle at center, transparent 0 24%, rgba(166,244,255,.18) 24.5% 25%, transparent 25.5% 47%, rgba(166,244,255,.18) 47.5% 48%, transparent 48.5% 70%, rgba(166,244,255,.2) 70.5% 71%, transparent 71.5%),
+                    conic-gradient(from 0deg, rgba(0,194,216,.16), rgba(255,255,255,.03), rgba(26,156,255,.16), rgba(0,194,216,.16));
+            border: 1px solid rgba(166,244,255,.28);
+            box-shadow: inset 0 0 50px rgba(0,194,216,.12), 0 22px 60px rgba(0,0,0,.24);
+        }
+
+        .radar::before, .radar::after {
+            content: "";
+            position: absolute;
+            inset: 50% 8% auto 8%;
+            height: 1px;
+            background: rgba(166,244,255,.22);
+        }
+        .radar::after { transform: rotate(90deg); }
+
+        .radar-center-dot {
+            position: absolute;
+            left: 50%;
+            top: 50%;
+            width: .75rem;
+            height: .75rem;
+            border-radius: 50%;
+            transform: translate(-50%, -50%);
+            background: #fff;
+            box-shadow: 0 0 0 .45rem rgba(255,255,255,.08), 0 0 22px rgba(166,244,255,.8);
+            z-index: 3;
+        }
+
+        .satellite-dot {
+            position: absolute;
+            width: .86rem;
+            height: .86rem;
+            border-radius: 50%;
+            transform: translate(-50%, -50%);
+            background: #48ffcf;
+            border: 2px solid rgba(255,255,255,.95);
+            box-shadow: 0 0 16px rgba(72,255,207,.7);
+            z-index: 4;
+        }
+
+        .satellite-dot::after {
+            content: attr(data-label);
+            position: absolute;
+            left: 50%;
+            top: 100%;
+            transform: translateX(-50%);
+            margin-top: .18rem;
+            color: rgba(255,255,255,.82);
+            font-size: .54rem;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        }
+
+        .radar-caption {
+            position: absolute;
+            left: 50%;
+            bottom: 15%;
+            transform: translateX(-50%);
+            color: rgba(255,255,255,.78);
             font-size: .78rem;
-            color: #6b7280;
-            text-transform: uppercase;
-            letter-spacing: .04em;
-        }
-        .stat-value {
-            font-weight: 700;
-            font-size: 1.05rem;
-        }
-        .table thead th {
+            font-weight: 800;
+            text-align: center;
             white-space: nowrap;
-            font-size: .8rem;
+        }
+
+        .table-shell {
+            border-radius: 1.2rem;
+            overflow: hidden;
+            border: 1px solid rgba(28,91,135,.12);
+            background: rgba(255,255,255,.72);
+        }
+
+        .table { margin-bottom: 0; }
+        .table thead th {
+            background: rgba(235, 249, 255, .92);
+            color: #29455f;
+            border-bottom: 1px solid rgba(28,91,135,.12);
+            white-space: nowrap;
+            font-size: .72rem;
+            letter-spacing: .08em;
+            text-transform: uppercase;
         }
         .table tbody td {
             vertical-align: middle;
-            font-size: .92rem;
+            font-size: .9rem;
+            border-color: rgba(28,91,135,.08);
         }
-        .mono {
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            font-size: .85rem;
-        }
-        .small-badge {
-            font-size: .72rem;
-        }
-        .leaflet-container {
-            background: #e9eef5;
+
+        .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: .84rem; }
+        .small-badge { font-size: .7rem; }
+
+        .alert {
+            border: 0;
+            border-radius: 1.1rem;
+            box-shadow: 0 14px 34px rgba(10,45,75,.12);
         }
     </style>
 </head>
 <body>
-<nav class="navbar navbar-dark bg-dark">
-    <div class="container-fluid px-4">
-      <span class="navbar-brand mb-0 h1">
-        SensAI PONYO Dashboard
-      </span>
-        <span class="badge text-bg-light" id="refreshBadge">Starting…</span>
-    </div>
-</nav>
-
-<main class="container py-4">
-    <div class="alert alert-warning d-none" id="warningBox"></div>
-    <div class="alert alert-danger d-none" id="errorBox"></div>
-
-    <div class="row g-4">
-        <div class="col-12">
-            <div class="card p-3 p-md-4">
-                <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-3">
-                    <div>
-                        <h3 class="mb-1">Latest location</h3>
-                        <div class="text-secondary" id="latestSummary">Waiting for data…</div>
-                    </div>
-                    <div class="text-end">
-                        <div class="stat-label">Data status</div>
-                        <div class="stat-value" id="dataStatus">Loading…</div>
-                    </div>
+<div class="app-shell">
+    <header class="topbar">
+        <div class="container-fluid px-4 px-lg-5 py-3">
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
+                <div>
+                    <div class="brand-kicker">Option B / Environmental Observatory</div>
+                    <h1 class="brand-title">PONYO Polar Research Station</h1>
                 </div>
-                <div id="map"></div>
+                <div class="refresh-pill" id="refreshBadge"><span class="pulse-dot"></span> Starting…</div>
             </div>
         </div>
+    </header>
 
-        <div class="col-12">
-            <div class="row g-3">
-                <div class="col-6 col-md-3">
-                    <div class="card p-3 h-100">
-                        <div class="stat-label">Last update</div>
+    <main class="container-fluid px-4 px-lg-5 py-4">
+        <div class="alert alert-warning d-none" id="warningBox"></div>
+        <div class="alert alert-danger d-none" id="errorBox"></div>
+
+        <section class="station-grid mb-3">
+            <div class="ice-panel p-3 p-md-4">
+                <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-3">
+                    <div>
+                        <div class="panel-label">Live position</div>
+                        <h2 class="panel-title">Whiteout map console</h2>
+                        <p class="panel-subtitle" id="latestSummary">Waiting for telemetry stream…</p>
+                    </div>
+                    <div class="text-md-end">
+                        <div class="stat-label">Data status</div>
+                        <div class="status-value" id="dataStatus">Loading…</div>
+                    </div>
+                </div>
+                <div class="map-shell">
+                    <div id="map"></div>
+                    <div class="map-chip"><span class="pulse-dot"></span><span>Bright basemap / GPS lock view</span></div>
+                </div>
+            </div>
+
+            <div class="metric-stack">
+                <div class="ice-panel p-3 p-md-4">
+                    <div class="panel-label">Atmosphere</div>
+                    <h2 class="panel-title">Sensor climate</h2>
+                    <p class="panel-subtitle">DHT, particulate, and GPS health at a glance.</p>
+                    <div class="metric-stack mt-3">
+                        <div class="metric-card" id="metricTemp">
+                            <div class="d-flex justify-content-between align-items-start gap-3">
+                                <div><div class="stat-label">Air temperature</div><div class="stat-value mt-2" id="statTemp">—</div></div>
+                                <div class="metric-icon">℃</div>
+                            </div>
+                        </div>
+                        <div class="metric-card" id="metricHumidity">
+                            <div class="d-flex justify-content-between align-items-start gap-3">
+                                <div><div class="stat-label">Humidity</div><div class="stat-value mt-2" id="statHumidity">—</div></div>
+                                <div class="metric-icon">%</div>
+                            </div>
+                        </div>
+                        <div class="metric-card" id="metricPM25">
+                            <div class="d-flex justify-content-between align-items-start gap-3">
+                                <div><div class="stat-label">PM2.5</div><div class="stat-value mt-2" id="statPM25">—</div></div>
+                                <div class="metric-icon">µg</div>
+                            </div>
+                        </div>
+                        <div class="metric-card" id="metricFix">
+                            <div class="d-flex justify-content-between align-items-start gap-3">
+                                <div><div class="stat-label">GPS health</div><div class="stat-value mt-2" id="statFix">—</div></div>
+                                <div class="metric-icon">⌖</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="secondary-grid mb-3">
+            <div class="ice-panel dark p-3 p-md-4">
+                <div class="d-flex justify-content-between align-items-start gap-3 mb-2">
+                    <div>
+                        <div class="panel-label">Satellite constellation</div>
+                        <h2 class="panel-title">Sky plot</h2>
+                        <p class="panel-subtitle">One dot per reported satellite.</p>
+                    </div>
+                    <div class="text-end">
+                        <div class="stat-label">Last packet</div>
                         <div class="stat-value" id="statTs">—</div>
                     </div>
                 </div>
-                <div class="col-6 col-md-3">
-                    <div class="card p-3 h-100">
-                        <div class="stat-label">Temperature</div>
-                        <div class="stat-value" id="statTemp">—</div>
-                    </div>
-                </div>
-                <div class="col-6 col-md-3">
-                    <div class="card p-3 h-100">
-                        <div class="stat-label">Humidity</div>
-                        <div class="stat-value" id="statHumidity">—</div>
-                    </div>
-                </div>
-                <div class="col-6 col-md-3">
-                    <div class="card p-3 h-100">
-                        <div class="stat-label">PM2.5</div>
-                        <div class="stat-value" id="statPM25">—</div>
+                <div class="constellation-wrap">
+                    <div class="radar" id="satelliteRadar" aria-label="Satellite constellation plot">
+                        <div class="radar-center-dot"></div>
+                        <div class="radar-caption" id="radarCaption">Awaiting satellite data</div>
                     </div>
                 </div>
             </div>
-        </div>
 
-        <div class="col-12">
-            <div class="card p-3 p-md-4">
-                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
-                    <div>
-                        <h4 class="mb-1">Last 10 rows</h4>
-                        <div class="text-secondary">Parsed from the JSON payload stored in the Google Form response sheet.</div>
-                    </div>
-                    <div class="text-secondary small" id="tableMeta">—</div>
-                </div>
-
-                <div class="table-responsive">
-                    <table class="table table-hover align-middle mb-0">
-                        <thead class="table-light">
-                        <tr>
-                            <th>Time</th>
-                            <th>GPS</th>
-                            <th>Temp</th>
-                            <th>Humidity</th>
-                            <th>PM2.5</th>
-                            <th>CPU Temp</th>
-                            <th>Public IP</th>
-                            <th>Errors</th>
-                            <th>Raw status</th>
-                        </tr>
-                        </thead>
-                        <tbody id="rowsTable">
-                        <tr>
-                            <td colspan="9" class="text-center text-secondary py-4">Loading data…</td>
-                        </tr>
-                        </tbody>
-                    </table>
+            <div class="ice-panel dark p-3 p-md-4">
+                <div class="panel-label">Station systems</div>
+                <h2 class="panel-title">Pi health capsule</h2>
+                <p class="panel-subtitle mb-3">CPU, memory, load, uptime, and power status from the latest telemetry packet.</p>
+                <div class="telemetry-strip">
+                    <div class="mini-readout"><div class="stat-label">CPU</div><div class="stat-value" id="statCPU">—</div></div>
+                    <div class="mini-readout"><div class="stat-label">CPU Temp</div><div class="stat-value" id="statCPUTemp">—</div></div>
+                    <div class="mini-readout"><div class="stat-label">Memory</div><div class="stat-value" id="statMem">—</div></div>
+                    <div class="mini-readout"><div class="stat-label">Uptime</div><div class="stat-value" id="statUptime">—</div></div>
                 </div>
             </div>
-        </div>
-    </div>
-</main>
+        </section>
+
+        <section class="ice-panel p-3 p-md-4">
+            <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-3">
+                <div>
+                    <div class="panel-label">Telemetry stream</div>
+                    <h3 class="panel-title">Last 10 packets</h3>
+                    <p class="panel-subtitle">Parsed from the JSON payload stored in the Google Form response sheet.</p>
+                </div>
+                <div class="text-secondary small mono" id="tableMeta">—</div>
+            </div>
+            <div class="table-responsive table-shell">
+                <table class="table table-hover align-middle">
+                    <thead>
+                    <tr>
+                        <th>Time</th><th>GPS</th><th>Temp</th><th>Humidity</th><th>PM1</th><th>PM2.5</th><th>PM10</th><th>CPU</th><th>CPU Temp</th><th>Mem</th><th>Public IP</th><th>Power</th><th>Errors</th><th>Status</th>
+                    </tr>
+                    </thead>
+                    <tbody id="rowsTable">
+                    <tr><td colspan="14" class="text-center text-secondary py-4">Loading data…</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+</div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 <script>
     const CONFIG = {
-        // Fill these from your Raspberry Pi config.yaml / Google Sheet
         spreadsheetId: '1jEug3hoUVYYNFci3bpt8H4chWXRY08nrXAIawHUN0VA',
         sheetName: 'Form Responses 1',
-
-        // Your JSON payload column.
-        // The code will try these first, then fall back to scanning the whole row.
         payloadColumnLetter: 'B',
         payloadColumnHeader: 'q1',
-
         pollMs: 5000,
         rowFetchLimit: 50,
         fallbackCenter: [43.6532, -79.3832],
@@ -186,8 +519,6 @@
     const state = {
         map: null,
         marker: null,
-        circle: null,
-        requestCounter: 0,
         timer: null,
         lastSuccessfulFetchAt: null,
         parsedRows: [],
@@ -203,15 +534,25 @@
     }
 
     function fmtNum(value, digits = 2, suffix = '') {
-        return typeof value === 'number' && Number.isFinite(value)
-            ? `${value.toFixed(digits)}${suffix}`
-            : '—';
+        const n = Number(value);
+        return Number.isFinite(n) ? `${n.toFixed(digits)}${suffix}` : '—';
     }
 
     function fmtDate(iso) {
         if (!iso) return '—';
         const d = new Date(iso);
         return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+    }
+
+    function fmtUptime(seconds) {
+        const s = Number(seconds);
+        if (!Number.isFinite(s)) return '—';
+        const days = Math.floor(s / 86400);
+        const hours = Math.floor((s % 86400) / 3600);
+        const mins = Math.floor((s % 3600) / 60);
+        if (days) return `${days}d ${hours}h ${mins}m`;
+        if (hours) return `${hours}h ${mins}m`;
+        return `${mins}m`;
     }
 
     function escapeHtml(str) {
@@ -237,43 +578,112 @@
 
     function initMap() {
         state.map = L.map('map', { zoomControl: true }).setView(CONFIG.fallbackCenter, CONFIG.fallbackZoom);
-        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-            maxZoom: 19,
-            attribution: '&copy; OpenStreetMap contributors'
+        L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+            maxZoom: 20,
+            subdomains: 'abcd',
+            attribution: '&copy; OpenStreetMap contributors &copy; CARTO'
         }).addTo(state.map);
     }
 
+    function firstDefined(...values) {
+        return values.find(v => v !== undefined && v !== null && v !== '');
+    }
+
+    function boolFrom(value) {
+        if (typeof value === 'boolean') return value;
+        if (typeof value === 'string') return ['true', '1', 'yes'].includes(value.trim().toLowerCase());
+        if (typeof value === 'number') return value !== 0;
+        return false;
+    }
+
     function normalizeRecord(obj, sourceRowIndex, rawJson) {
+        const rawGps = obj?.gps ?? null;
+        const rawSys = obj?.sys ?? null;
+        const rawPower = rawSys?.Power ?? rawSys?.power ?? obj?.power ?? null;
+        const timeUnix = Number(obj?.time_unix);
+
+        const ts = typeof obj?.ts === 'string'
+            ? obj.ts
+            : Number.isFinite(timeUnix)
+                ? new Date(timeUnix * 1000).toISOString()
+                : null;
+
+        const lat = Number(firstDefined(rawGps?.Latitude, rawGps?.lat, rawGps?.latitude));
+        const lon = Number(firstDefined(rawGps?.Longitude, rawGps?.lon, rawGps?.lng, rawGps?.longitude));
+        const coordsInRange = Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+        const isZeroZero = coordsInRange && lat === 0 && lon === 0;
+        const validCoords = coordsInRange && !isZeroZero;
+        const hasFix = rawGps
+            ? boolFrom(firstDefined(rawGps?.HasFix, rawGps?.has_fix, rawGps?.hasFix, false))
+            : false;
+
         const record = {
             sourceRowIndex,
             rawJson,
-            ts: typeof obj?.ts === 'string' ? obj.ts : null,
+            ts,
+            timeUnix: Number.isFinite(timeUnix) ? timeUnix : null,
             dht: obj?.dht ?? null,
             pm: obj?.pm ?? null,
-            gps: obj?.gps ?? null,
-            net: obj?.net ?? null,
-            sys: obj?.sys ?? null,
-            power: obj?.power ?? null,
-            errors: Array.isArray(obj?.errors) ? obj.errors : []
-        };
-
-        const lat = Number(record.gps?.lat);
-        const lon = Number(record.gps?.lon);
-        const hasFix = record.gps?.has_fix === true;
-        const validCoords = Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
-
-        record.location = {
-            hasFix,
-            lat: validCoords ? lat : null,
-            lon: validCoords ? lon : null,
-            valid: hasFix && validCoords,
-            reason: !record.gps
-                ? 'No gps object'
-                : !hasFix
-                    ? 'GPS has no fix'
-                    : !validCoords
-                        ? 'Invalid lat/lon'
-                        : null
+            gps: rawGps,
+            sys: rawSys,
+            power: rawPower,
+            errors: Array.isArray(obj?.errors) ? obj.errors : [],
+            env: {
+                tempC: firstDefined(
+                    obj?.dht?.Temperature,
+                    obj?.dht?.temperature,
+                    obj?.dht?.temp_c,
+                    obj?.dht?.TemperatureC,
+                    obj?.dht?.temperature_c,
+                    obj?.temp_c,
+                    obj?.Temperature,
+                    obj?.TemperatureC
+                ),
+                humidityPct: firstDefined(
+                    obj?.dht?.Humidity,
+                    obj?.dht?.humidity,
+                    obj?.dht?.humidity_pct,
+                    obj?.dht?.HumidityPct,
+                    obj?.dht?.humidityPercent,
+                    obj?.humidity_pct,
+                    obj?.Humidity,
+                    obj?.HumidityPct
+                )
+            },
+            location: {
+                hasFix,
+                lat: validCoords ? lat : null,
+                lon: validCoords ? lon : null,
+                altM: firstDefined(rawGps?.AltitudeM, rawGps?.alt_m, rawGps?.altitude_m),
+                satellites: firstDefined(rawGps?.Satellites, rawGps?.sats, rawGps?.satellites),
+                fixQuality: firstDefined(rawGps?.FixQuality, rawGps?.fix_quality, rawGps?.fixQuality),
+                speedKPH: firstDefined(rawGps?.SpeedKPH, rawGps?.speed_kph),
+                speedKnots: firstDefined(rawGps?.SpeedKnots, rawGps?.speed_knots),
+                trackDeg: firstDefined(rawGps?.TrackDeg, rawGps?.track_deg),
+                valid: hasFix && validCoords,
+                reason: !rawGps
+                    ? 'No gps object'
+                    : !hasFix
+                        ? 'GPS has no fix'
+                        : isZeroZero
+                            ? 'GPS is 0,0'
+                            : !validCoords
+                                ? 'Invalid lat/lon'
+                                : null
+            },
+            system: {
+                localIp: firstDefined(rawSys?.LocalIP, rawSys?.local_ip, obj?.net?.local_ip),
+                publicIp: firstDefined(rawSys?.PublicIP, rawSys?.public_ip, obj?.net?.public_ip),
+                cpuPct: firstDefined(rawSys?.CPUPct, rawSys?.cpu_pct),
+                cpuTempC: firstDefined(rawSys?.CPUTempC, rawSys?.cpu_temp_c),
+                load1: firstDefined(rawSys?.Load1, rawSys?.load1),
+                load5: firstDefined(rawSys?.Load5, rawSys?.load5),
+                load15: firstDefined(rawSys?.Load15, rawSys?.load15),
+                memTotalMB: firstDefined(rawSys?.MemTotalMB, rawSys?.mem_total_mb),
+                memAvailMB: firstDefined(rawSys?.MemAvailMB, rawSys?.mem_avail_mb),
+                memUsedMB: firstDefined(rawSys?.MemUsedMB, rawSys?.mem_used_mb),
+                uptimeSec: firstDefined(rawSys?.UptimeSec, rawSys?.uptime_sec)
+            }
         };
 
         record.sortTime = record.ts && !Number.isNaN(new Date(record.ts).getTime())
@@ -301,7 +711,7 @@
         if (!text.startsWith('{') || !text.endsWith('}')) return null;
         try {
             const parsed = JSON.parse(text);
-            if (parsed && typeof parsed === 'object' && ('ts' in parsed || 'gps' in parsed || 'pm' in parsed || 'sys' in parsed)) {
+            if (parsed && typeof parsed === 'object' && ('ts' in parsed || 'time_unix' in parsed || 'gps' in parsed || 'pm' in parsed || 'sys' in parsed)) {
                 return { raw: text, parsed };
             }
         } catch (_) {
@@ -312,7 +722,6 @@
 
     function findJsonCell(rowCells, headers = []) {
         const preferredIndexes = [];
-
         const colIndex = columnLetterToIndex(CONFIG.payloadColumnLetter);
         if (colIndex >= 0) preferredIndexes.push(colIndex);
 
@@ -333,8 +742,8 @@
             if (preferredIndexes.includes(i)) continue;
             const hit = tryParsePayloadCell(rowCells[i]);
             if (hit && !hit.parseError) return { ...hit, usedIndex: i, preferred: false };
+            if (hit && hit.parseError) return { usedIndex: i, preferred: false, brokenJson: true, raw: String(rowCells[i] ?? '') };
         }
-
         return null;
     }
 
@@ -351,20 +760,16 @@
         if (!CONFIG.spreadsheetId || !CONFIG.sheetName) {
             throw new Error('Missing spreadsheetId or sheetName in CONFIG.');
         }
-
         const query = encodeURIComponent(`select * order by A desc limit ${CONFIG.rowFetchLimit}`);
         const url = `https://docs.google.com/spreadsheets/d/${CONFIG.spreadsheetId}/gviz/tq?sheet=${encodeURIComponent(CONFIG.sheetName)}&tq=${query}`;
-
         const res = await fetch(url, { cache: 'no-store' });
         if (!res.ok) {
             throw new Error(`Sheet request failed with HTTP ${res.status}. Make sure the sheet is published or readable.`);
         }
-
         const text = await res.text();
         const gviz = parseGvizResponse(text);
         const rows = gviz?.table?.rows ?? [];
         const headers = (gviz?.table?.cols ?? []).map(c => c?.label || c?.id || '');
-
         return {
             headers,
             rows: rows.map((row, idx) => {
@@ -375,57 +780,38 @@
     }
 
     function parseRows(sheetData) {
-
         const parsedRows = [];
         const invalidRows = [];
         const rawRows = sheetData?.rows || [];
+        const headers = sheetData?.headers || [];
+
         for (const row of rawRows) {
-            const payloadCell = row.cells?.[1];
-            const raw = String(payloadCell ?? '').trim();
-
-            if (!raw) {
-                invalidRows.push({
-                    sourceRowIndex: row.index,
-                    reason: 'row.cells[1] is empty.',
-                    sample: ''
-                });
+            const payloadCell = findJsonCell(row.cells || [], headers);
+            if (!payloadCell) {
+                invalidRows.push({ sourceRowIndex: row.index, reason: 'No JSON payload cell found in this row.', sample: '' });
                 continue;
             }
-
-            let parsed;
-            try {
-                parsed = JSON.parse(raw);
-            } catch (err) {
-                invalidRows.push({
-                    sourceRowIndex: row.index,
-                    reason: `row.cells[1] contains invalid JSON: ${err.message}`,
-                    sample: raw.slice(0, 180)
-                });
+            if (payloadCell.brokenJson) {
+                invalidRows.push({ sourceRowIndex: row.index, reason: `Column ${payloadCell.usedIndex + 1} contains invalid JSON.`, sample: payloadCell.raw.slice(0, 180) });
                 continue;
             }
-
             try {
-                parsedRows.push(normalizeRecord(parsed, row.index, raw));
+                parsedRows.push(normalizeRecord(payloadCell.parsed, row.index, payloadCell.raw));
             } catch (err) {
-                invalidRows.push({
-                    sourceRowIndex: row.index,
-                    reason: `JSON normalization failed: ${err.message}`,
-                    sample: raw.slice(0, 180)
-                });
+                invalidRows.push({ sourceRowIndex: row.index, reason: `JSON normalization failed: ${err.message}`, sample: payloadCell.raw.slice(0, 180) });
             }
         }
-
         parsedRows.sort((a, b) => b.sortTime - a.sortTime || b.sourceRowIndex - a.sourceRowIndex);
-
         return { parsedRows, invalidRows };
     }
+
     function latestValidLocation(records) {
         return records.find(r => r.location.valid) || null;
     }
 
     function renderMap(record) {
         if (!record) {
-            el('latestSummary').textContent = 'No valid GPS fix found in the latest rows.';
+            el('latestSummary').textContent = 'No valid GPS fix found in the latest rows. Map position was not updated.';
             el('dataStatus').textContent = 'No map fix';
             return;
         }
@@ -437,36 +823,103 @@
           ${escapeHtml(fmtDate(record.ts))}<br>
           Lat: ${lat.toFixed(6)}<br>
           Lon: ${lon.toFixed(6)}<br>
-          Sats: ${escapeHtml(fmt(record.gps?.sats))}<br>
-          Fix: ${escapeHtml(fmt(record.gps?.fix_quality))}
-        </div>
-      `;
+          Alt: ${escapeHtml(fmtNum(record.location.altM, 1, ' m'))}<br>
+          Sats: ${escapeHtml(fmt(record.location.satellites))}<br>
+          Fix: ${escapeHtml(fmt(record.location.fixQuality))}<br>
+          Track: ${escapeHtml(fmtNum(record.location.trackDeg, 1, '°'))}
+        </div>`;
 
         if (!state.marker) {
             state.marker = L.marker([lat, lon]).addTo(state.map);
         } else {
             state.marker.setLatLng([lat, lon]);
         }
-
         state.marker.bindPopup(popup);
         state.map.setView([lat, lon], CONFIG.mapZoomOnFix);
+        el('latestSummary').textContent = `${fmtDate(record.ts)} • ${lat.toFixed(6)}, ${lon.toFixed(6)} • ${record.location.satellites ?? '—'} satellites`;
+        el('dataStatus').textContent = record.errors.length ? 'Live with warnings' : 'Live data OK';
+    }
 
-        el('latestSummary').textContent = `${fmtDate(record.ts)} • ${lat.toFixed(6)}, ${lon.toFixed(6)} • ${record.gps?.sats ?? '—'} satellites`;
-        el('dataStatus').textContent = 'Live data OK';
+    function setMetricFill(id, value, min, max) {
+        const node = el(id);
+        if (!node) return;
+        const n = Number(value);
+        const pct = Number.isFinite(n) ? Math.max(0, Math.min(100, ((n - min) / (max - min)) * 100)) : 0;
+        node.style.setProperty('--metric-fill', `${pct}%`);
+    }
+
+
+    function renderSatelliteRadar(record) {
+        const radar = el('satelliteRadar');
+        const caption = el('radarCaption');
+        if (!radar || !caption) return;
+
+        radar.querySelectorAll('.satellite-dot').forEach(dot => dot.remove());
+
+        const satCountRaw = record?.location?.satellites;
+        const satCount = Math.max(0, Math.min(32, Math.floor(Number(satCountRaw))));
+        const hasValidFix = record?.location?.valid === true;
+
+        if (!satCount) {
+            caption.textContent = 'No satellite count';
+            return;
+        }
+
+        caption.textContent = `${satCount} satellite${satCount === 1 ? '' : 's'} in view${hasValidFix ? '' : ' • no valid fix'}`;
+
+        // The payload only gives a satellite count, not real satellite azimuth/elevation.
+        // These dots are therefore an evenly distributed visual plot, not true sky positions.
+        const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+        for (let i = 0; i < satCount; i++) {
+            const dot = document.createElement('span');
+            dot.className = 'satellite-dot';
+            dot.dataset.label = String(i + 1).padStart(2, '0');
+
+            const radiusPct = 16 + (Math.sqrt((i + 0.5) / satCount) * 38);
+            const angle = i * goldenAngle - Math.PI / 2;
+            const xPct = 50 + Math.cos(angle) * radiusPct;
+            const yPct = 50 + Math.sin(angle) * radiusPct;
+
+            dot.style.left = `${xPct}%`;
+            dot.style.top = `${yPct}%`;
+            dot.style.opacity = hasValidFix ? '1' : '.48';
+            radar.appendChild(dot);
+        }
     }
 
     function renderStats(latest) {
         el('statTs').textContent = latest ? fmtDate(latest.ts) : '—';
-        el('statTemp').textContent = latest ? fmtNum(Number(latest.dht?.temp_c), 1, ' °C') : '—';
-        el('statHumidity').textContent = latest ? fmtNum(Number(latest.dht?.humidity_pct), 1, ' %') : '—';
-        el('statPM25').textContent = latest && latest.pm?.PM2_5_ATM !== undefined ? `${latest.pm.PM2_5_ATM} µg/m³` : '—';
+        el('statTemp').textContent = latest ? fmtNum(latest.env.tempC, 1, ' °C') : '—';
+        el('statHumidity').textContent = latest ? fmtNum(latest.env.humidityPct, 1, ' %') : '—';
+        el('statPM25').textContent = latest ? fmtNum(latest.pm?.PM2_5_ATM, 0, ' µg/m³') : '—';
+        el('statCPU').textContent = latest ? fmtNum(latest.system.cpuPct, 1, ' %') : '—';
+        el('statCPUTemp').textContent = latest ? fmtNum(latest.system.cpuTempC, 1, ' °C') : '—';
+        el('statMem').textContent = latest ? `${fmtNum(latest.system.memUsedMB, 0, '')} / ${fmtNum(latest.system.memTotalMB, 0, '')} MB` : '—';
+        el('statUptime').textContent = latest ? fmtUptime(latest.system.uptimeSec) : '—';
+        el('statFix').textContent = latest?.location?.valid ? `${latest.location.satellites ?? '—'} sats` : (latest?.location?.reason || '—');
+
+        setMetricFill('metricTemp', latest?.env?.tempC, -10, 45);
+        setMetricFill('metricHumidity', latest?.env?.humidityPct, 0, 100);
+        setMetricFill('metricPM25', latest?.pm?.PM2_5_ATM, 0, 100);
+        setMetricFill('metricFix', latest?.location?.valid ? 100 : 0, 0, 100);
+        renderSatelliteRadar(latest);
     }
 
     function gpsCell(record) {
         if (!record.gps) return '<span class="badge text-bg-secondary small-badge">No GPS</span>';
-        if (!record.gps.has_fix) return '<span class="badge text-bg-warning small-badge">No fix</span>';
-        if (!record.location.valid) return '<span class="badge text-bg-danger small-badge">Bad coords</span>';
+        if (!record.location.hasFix) return '<span class="badge text-bg-warning small-badge">No fix</span>';
+        if (!record.location.valid) return `<span class="badge text-bg-danger small-badge">${escapeHtml(record.location.reason || 'Bad coords')}</span>`;
         return `<span class="mono">${record.location.lat.toFixed(5)}, ${record.location.lon.toFixed(5)}</span>`;
+    }
+
+    function powerCell(record) {
+        const p = record.power;
+        if (!p) return '—';
+        const active = ['undervolt_now', 'freq_capped_now', 'throttled_now', 'soft_temp_now'].filter(k => p[k] === true);
+        if (active.length) return `<span class="badge text-bg-danger small-badge">${escapeHtml(active.join(', '))}</span>`;
+        const occurred = ['undervolt_occurred', 'freq_capped_occurred', 'throttled_occurred', 'soft_temp_occurred'].filter(k => p[k] === true);
+        if (occurred.length) return `<span class="badge text-bg-warning small-badge">Past: ${escapeHtml(occurred.join(', '))}</span>`;
+        return `<span class="badge text-bg-success small-badge">OK</span> <span class="mono">${escapeHtml(p.raw_hex ?? '')}</span>`;
     }
 
     function rowStatusCell(record) {
@@ -481,25 +934,27 @@
     function renderTable(records) {
         const tbody = el('rowsTable');
         const top10 = records.slice(0, 10);
-
         if (!top10.length) {
-            tbody.innerHTML = '<tr><td colspan="9" class="text-center text-secondary py-4">No valid JSON rows found.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="14" class="text-center text-secondary py-4">No valid JSON rows found.</td></tr>';
             return;
         }
-
         tbody.innerHTML = top10.map(r => `
         <tr>
           <td>${escapeHtml(fmtDate(r.ts))}</td>
           <td>${gpsCell(r)}</td>
-          <td>${escapeHtml(fmtNum(Number(r.dht?.temp_c), 1, ' °C'))}</td>
-          <td>${escapeHtml(fmtNum(Number(r.dht?.humidity_pct), 1, ' %'))}</td>
-          <td>${escapeHtml(r.pm?.PM2_5_ATM ?? '—')}</td>
-          <td>${escapeHtml(fmtNum(Number(r.sys?.cpu_temp_c), 1, ' °C'))}</td>
-          <td class="mono">${escapeHtml(r.net?.public_ip || '—')}</td>
+          <td>${escapeHtml(fmtNum(r.env.tempC, 1, ' °C'))}</td>
+          <td>${escapeHtml(fmtNum(r.env.humidityPct, 1, ' %'))}</td>
+          <td>${escapeHtml(fmtNum(r.pm?.PM1_0_ATM, 0))}</td>
+          <td>${escapeHtml(fmtNum(r.pm?.PM2_5_ATM, 0))}</td>
+          <td>${escapeHtml(fmtNum(r.pm?.PM10_0_ATM, 0))}</td>
+          <td>${escapeHtml(fmtNum(r.system.cpuPct, 1, ' %'))}</td>
+          <td>${escapeHtml(fmtNum(r.system.cpuTempC, 1, ' °C'))}</td>
+          <td>${escapeHtml(fmtNum(r.system.memUsedMB, 0, ' MB'))}</td>
+          <td class="mono">${escapeHtml(r.system.publicIp || '—')}</td>
+          <td>${powerCell(r)}</td>
           <td>${r.errors.length ? `<span class="text-danger">${escapeHtml(r.errors.join(' | '))}</span>` : '<span class="text-success">None</span>'}</td>
           <td>${rowStatusCell(r)}</td>
-        </tr>
-      `).join('');
+        </tr>`).join('');
     }
 
     function renderMeta(parsedRows, invalidRows) {
@@ -508,11 +963,7 @@
             setWarning('');
             return;
         }
-
-        const firstFew = invalidRows.slice(0, 3)
-            .map(r => `Row ${r.sourceRowIndex}: ${escapeHtml(r.reason)}`)
-            .join('<br>');
-
+        const firstFew = invalidRows.slice(0, 3).map(r => `Row ${r.sourceRowIndex}: ${escapeHtml(r.reason)}`).join('<br>');
         setWarning(`Some rows were skipped.<br>${firstFew}`);
     }
 

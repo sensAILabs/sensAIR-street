@@ -5,12 +5,11 @@ import (
 	"context"
 	_ "embed"
 	"encoding/binary"
-	"net/url"
-	"regexp"
-
 	"encoding/json"
 	"fmt"
+	"net/url"
 
+	"github.com/adrianmo/go-nmea"
 	"github.com/warthog618/go-gpiocdev"
 
 	"io"
@@ -54,24 +53,6 @@ type fileConfig struct {
 
 /* ---------- main: now gathers SYS + NET too ---------- */
 
-var GPSReaderConst func(ctx context.Context) (GPSFix, error)
-
-func getGPSReader(ctx context.Context) func(ctx context.Context) (GPSFix, error) {
-	if GPSReaderConst != nil {
-		return GPSReaderConst
-	}
-	gps, _, err := GetGPSReaderPassive(ctx)
-	if err != nil {
-		GPSReaderConst = nil
-		log.Printf("error initializing GPS: %v", err)
-		return func(ctx context.Context) (GPSFix, error) {
-			return GPSFix{}, err
-		}
-	}
-	GPSReaderConst = gps
-	return GPSReaderConst
-}
-
 func main() {
 
 	yamlFile, err := os.ReadFile("config.yaml") // Or ioutil.ReadFile("config.yaml")
@@ -93,15 +74,61 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pmReader, closePM, err := GetPMS5003Reader(ctx)
-	if err != nil {
-		log.Printf("error initializing PMS7003: %v", err)
+	pmReader, pmConnectErr := GetPMS5003Reader(ctx)
+	if pmConnectErr != nil {
+		pmReader = func() (PMSATMData, error) {
+			return PMSATMData{}, pmConnectErr
+		}
+		go func() {
+			fmt.Println("Retry GetPMS5003Reader in a parallel thread ...")
+			for {
+				pmReader2, pmConnectErr2 := GetPMS5003Reader(ctx)
+				if pmConnectErr2 != nil {
+					pmReader = pmReader2
+					return
+				}
+				time.Sleep(1 * time.Second)
+			}
+		}()
 	}
-	defer closePM()
 
 	sysReader := GetSystemSnapshotReader()
 
-	getTemperatureHumidityReader, _ := GetTemperatureHumidityReader(ctx)
+	getTemperatureHumidityReader, dhtConnectErr := GetTemperatureHumidityReader(ctx)
+	if dhtConnectErr != nil {
+		getTemperatureHumidityReader = func() (HumidityTemperature, error) {
+			return HumidityTemperature{}, dhtConnectErr
+		}
+		go func() {
+			fmt.Println("Retry GetTemperatureHumidityReader in a parallel thread ...")
+			for {
+				getTemperatureHumidityReader2, dhtConnectErr2 := GetTemperatureHumidityReader(ctx)
+				if dhtConnectErr2 == nil {
+					getTemperatureHumidityReader = getTemperatureHumidityReader2
+					return
+				}
+				time.Sleep(1 * time.Second)
+			}
+		}()
+	}
+
+	getGPSReader, gpsConnectErr := GetGPSReaderActive(ctx)
+	if gpsConnectErr != nil {
+		getGPSReader = func() (GPSFix, error) {
+			return GPSFix{}, gpsConnectErr
+		}
+		go func() {
+			fmt.Println("Retry GetGPSReaderActive in a parallel thread ...")
+			for {
+				getGPSReader2, gpsConnectErr2 := GetGPSReaderActive(ctx)
+				if gpsConnectErr2 == nil {
+					getGPSReader = getGPSReader2
+					return
+				}
+				time.Sleep(1 * time.Second)
+			}
+		}()
+	}
 
 	period := 5 * time.Second
 	if CNF.SendRateSecond > 0 {
@@ -110,7 +137,6 @@ func main() {
 	ticker := time.NewTicker(period)
 	defer ticker.Stop()
 
-	var wg sync.WaitGroup
 	for {
 		select {
 		case <-ctx.Done():
@@ -118,107 +144,49 @@ func main() {
 			return
 		case <-ticker.C:
 			// Read sensors concurrently, then print one JSON line.
-			var (
-				dhtVal HumidityTemperature
-				pmVal  PMSATMData
-				gpsVal GPSFix
-				sysVal SystemSnapshot
-
-				dhtErr, pmErr, gpsErr, sysErr error
-			)
-
-			wg.Add(4)
-			fmt.Println("Time start requesting sensors: ", time.Now())
-			go func() {
-				defer wg.Done()
-
-				dhtVal, dhtErr = getTemperatureHumidityReader(ctx)
-
-			}()
-
-			go func() {
-				defer wg.Done()
-				if pmReader != nil {
-					pmVal, pmErr = pmReader(ctx)
-				}
-			}()
-
-			go func() {
-				defer wg.Done()
-
-				gpsVal, gpsErr = getGPSReader(ctx)(ctx)
-
-			}()
-
-			go func() {
-				defer wg.Done()
-				sysVal, sysErr = sysReader(ctx)
-			}()
-
-			wg.Wait()
-
-			now := time.Now().UTC().Format(time.RFC3339)
-			fmt.Println("Time all sensors responded: ", now)
-
+			now := time.Now().UTC()
 			rec := LogLine{
-				TS: now,
+				TS:       now.Format(time.RFC3339),
+				TimeUnix: now.Unix(),
+				Errors:   []string{},
 			}
 
-			if dhtErr == nil {
-				rec.DHT = &DHTReading{
-					HumidityPct: dhtVal.Humidity,
-					TempC:       dhtVal.Temperature,
-				}
+			lock := sync.Mutex{}
+			addErr := func(module string, err error) {
+				lock.Lock()
+				defer lock.Unlock()
+				rec.Errors = append(rec.Errors, fmt.Sprintf("%s:%s", module, err.Error()))
+			}
+
+			dhtVal, dhtErr := getTemperatureHumidityReader()
+			if dhtErr != nil {
+				addErr("DHT", dhtErr)
 			} else {
-				rec.Errors = append(rec.Errors, fmt.Sprintf("dht:%v", dhtErr))
+				rec.DHT = &dhtVal
 			}
 
-			if pmErr == nil {
+			pmVal, pmErr := pmReader()
+			if pmErr != nil {
+				addErr("PM", pmErr)
+			} else {
 				rec.PM = &pmVal
-			} else {
-				rec.Errors = append(rec.Errors, fmt.Sprintf("PMS7003 Error:%v", pmErr))
 			}
 
-			if gpsErr == nil {
-				if gpsVal.HasFix {
-					rec.GPS = &GPSReading{
-						Lat:        gpsVal.Latitude,
-						Lon:        gpsVal.Longitude,
-						AltM:       gpsVal.AltitudeM,
-						Satellites: gpsVal.Satellites,
-						FixQuality: gpsVal.FixQuality,
-						HasFix:     gpsVal.HasFix,
-					}
-				} else {
-					rec.GPS = &GPSReading{HasFix: false, FixQuality: gpsVal.FixQuality, Satellites: gpsVal.Satellites}
-				}
+			gpsVal, gpsErr := getGPSReader()
+			if gpsErr != nil {
+				addErr("GPS", gpsErr)
 			} else {
-				rec.Errors = append(rec.Errors, fmt.Sprintf("gps:%v", gpsErr))
+				rec.GPS = &gpsVal
 			}
 
-			if sysErr == nil {
-				rec.Net = &NetInfo{
-					LocalIP:  sysVal.LocalIP,
-					PublicIP: sysVal.PublicIP,
-				}
-				rec.Sys = &SysInfo{
-					CPUPct:     round1(sysVal.CPUPct),
-					CPUTempC:   sysVal.CPUTempC,
-					Load1:      sysVal.Load1,
-					Load5:      sysVal.Load5,
-					Load15:     sysVal.Load15,
-					MemTotalMB: sysVal.MemTotalMB,
-					MemAvailMB: sysVal.MemAvailMB,
-					MemUsedMB:  sysVal.MemUsedMB,
-					UptimeSec:  sysVal.UptimeSec,
-				}
-				if sysVal.Power != nil {
-					rec.Power = sysVal.Power
-				}
+			sysVal, sysErr := sysReader(ctx)
+			if sysErr != nil {
+				addErr("System", sysErr)
 			} else {
-				rec.Errors = append(rec.Errors, fmt.Sprintf("sys:%v", sysErr))
+				rec.Sys = &sysVal
 			}
 
+			fmt.Printf("Time duration to gather all sensors: %s\n", time.Since(now))
 			// Emit compact JSON one line
 			recordJson, err := json.Marshal(rec)
 			if err != nil {
@@ -228,7 +196,7 @@ func main() {
 			fmt.Println(string(recordJson))
 			// Append to Google Sheet (short timeout so we don't stall the 5s loop)
 
-			ctxPost, cancel := context.WithTimeout(ctx, 2*time.Second)
+			ctxPost, cancel := context.WithTimeout(ctx, 10*time.Second)
 			err = SubmitToGoogleFormJSONOnly(ctxPost, string(recordJson))
 			cancel()
 			if err != nil {
@@ -254,7 +222,7 @@ type HumidityTemperature struct {
 	Temperature float32
 }
 
-func GetTemperatureHumidityReader(ctx context.Context) (res func(ctx context.Context) (HumidityTemperature, error), initErr error) {
+func GetTemperatureHumidityReader(ctx context.Context) (res func() (HumidityTemperature, error), initErr error) {
 	log.Println("Init getDhtReader...")
 
 	timeNow := time.Now()
@@ -265,18 +233,14 @@ func GetTemperatureHumidityReader(ctx context.Context) (res func(ctx context.Con
 	// 1. Initialize the GPIO host
 	err := dht.HostInit()
 	if err != nil {
-		return func(ctx context.Context) (HumidityTemperature, error) {
-			return HumidityTemperature{}, err
-		}, err
+		return nil, err
 	}
 
 	// 2. Create a new DHT22 reader on GPIO 19
 	// Options: dht.Celsius or dht.Fahrenheit
 	sensor, err := dht.NewDHT(fmt.Sprintf("GPIO%d", CNF.DhtPinName), dht.Celsius, "dht22")
 	if err != nil {
-		return func(ctx context.Context) (HumidityTemperature, error) {
-			return HumidityTemperature{}, err
-		}, err
+		return nil, err
 	}
 
 	var (
@@ -311,17 +275,7 @@ func GetTemperatureHumidityReader(ctx context.Context) (res func(ctx context.Con
 		}
 
 	}()
-	return func(ctx context.Context) (HumidityTemperature, error) {
-		log.Println("Read getDhtReader...")
-		timeNow = time.Now()
-		defer func() {
-			log.Printf("Time passed to Read getDhtReader done: %v", time.Since(timeNow))
-		}()
-		select {
-		case <-ctx.Done():
-			return HumidityTemperature{}, ctx.Err()
-		default:
-		}
+	return func() (HumidityTemperature, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return HumidityTemperature{Humidity: hu, Temperature: temp}, lastErr
@@ -343,8 +297,7 @@ type PMSATMData struct {
 }
 
 func GetPMS5003Reader(ctx context.Context) (
-	func(ctx context.Context) (PMSATMData, error),
-	func(),
+	func() (PMSATMData, error),
 	error,
 ) {
 
@@ -362,19 +315,17 @@ func GetPMS5003Reader(ctx context.Context) (
 
 	port, err := serial.Open(CNF.PMPinName, mode)
 	if err != nil {
-		return nil, func() {}, err
+		return nil, err
 	}
+	context.AfterFunc(ctx, func() {
+		port.Close()
+	})
 
 	var (
 		mu        sync.RWMutex
 		latest    PMSATMData
 		lastError error
-		running   = true
 	)
-	closer := func() {
-		running = false
-		_ = port.Close()
-	}
 
 	// --- BACKGROUND READER ---
 	go func() {
@@ -383,12 +334,12 @@ func GetPMS5003Reader(ctx context.Context) (
 		buf := make([]byte, 1)
 		frame := make([]byte, 32)
 
-		for running {
+		for {
 			if ctx.Err() != nil {
 				lastError = ctx.Err()
-				closer()
-				continue
+				return
 			}
+			time.Sleep(time.Second * 1)
 			// find header 0x42
 			if _, err := port.Read(buf); err != nil {
 				lastError = err
@@ -445,24 +396,16 @@ func GetPMS5003Reader(ctx context.Context) (
 	}()
 
 	// --- READER FUNCTION (non-blocking) ---
-	reader := func(ctx context.Context) (PMSATMData, error) {
-		timeNow := time.Now()
-		defer func() {
-			log.Printf("Time passed to Read PMS  done: %v", time.Since(timeNow))
-		}()
+	reader := func() (PMSATMData, error) {
 		mu.RLock()
 		defer mu.RUnlock()
 
-		if lastError != nil {
-			return PMSATMData{}, lastError
-		}
-
-		return latest, nil
+		return latest, lastError
 	}
 
 	// --- CLEANUP ---
 
-	return reader, closer, nil
+	return reader, nil
 }
 
 /* ------------------- GPS (NEO-6M) ------------------- */
@@ -472,127 +415,128 @@ type GPSFix struct {
 	Longitude  float64
 	AltitudeM  float64
 	Satellites int
-	FixQuality string // "0" no fix, "1" GPS fix, "2" DGPS, etc. (NMEA GGA)
-	HasFix     bool
+
+	// From NMEA GGA:
+	// "0" = no fix
+	// "1" = GPS fix
+	// "2" = DGPS fix
+	// etc.
+	FixQuality string
+
+	HasFix bool
+
+	// From NMEA RMC:
+	SpeedKnots float64 // speed over ground in knots
+	SpeedKPH   float64 // speed over ground in kilometers/hour
+	TrackDeg   float64 // course/track over ground in degrees true
 }
 
-func GetGPSReaderPassive(ctx context.Context) (
-	func(ctx context.Context) (GPSFix, error),
-	func(),
+func GetGPSReaderActive(ctx context.Context) (
+	func() (GPSFix, error),
 	error,
 ) {
-	log.Println("Init GetGPSReader (AT Command Mode)...")
+	log.Println("Init GetGPSReaderPassive (NMEA Mode)...")
 
 	mode := &serial.Mode{BaudRate: 9600}
+
 	port, err := serial.Open(CNF.GPSPortNameAlt, mode)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	context.AfterFunc(ctx, func() {
+		_ = port.Close()
+	})
+
+	// Equivalent to:
+	// echo '$GPS_START' > /dev/ttyUSB2
+	if _, err := port.Write([]byte("$GPS_START\n")); err != nil {
+		_ = port.Close()
+		return nil, fmt.Errorf("failed to initialize GPS with $GPS_START: %w", err)
 	}
 
 	var mu sync.RWMutex
 	var lastFix GPSFix
 	var lastErr error
 
-	// Helper to send command and get response
-	queryModem := func(cmd string) (string, error) {
-		_, err := port.Write([]byte(cmd + "\r\n"))
-		if err != nil {
-			return "", err
-		}
-
-		var response string
-		scanner := bufio.NewScanner(port)
-		for scanner.Scan() {
-			line := scanner.Text()
-			response += line + "\n"
-			if strings.Contains(line, "OK") {
-				break
-			}
-			if strings.Contains(line, "ERROR") {
-				log.Println("ERROR GPS:", line)
-				break
-			}
-		}
-		return response, scanner.Err()
-	}
-
-	// Background Polling Goroutine
 	go func() {
-		defer log.Println("GPS reader stopped")
+		defer log.Println("GPS NMEA reader stopped")
 
-		// 1. Initial Unlock
-		if _, err := queryModem("AT!ENTERCND=\"A710\""); err != nil {
-			log.Println("GPS reader ENTERCND stopped,Error")
-		}
+		scanner := bufio.NewScanner(port)
+		scanner.Buffer(make([]byte, 1024), 64*1024)
 
-		for {
+		for scanner.Scan() {
 			select {
 			case <-ctx.Done():
+				lastErr = ctx.Err()
 				return
 			default:
 			}
 
-			var fix GPSFix
-
-			// 2. Get Location
-			locResp, err := queryModem("AT!GPSLOC?")
-			if err == nil && strings.Contains(locResp, "Lat:") {
-				// Parse DMS: Lat: 43 Deg 42 Min 21.50 Sec N
-				// You can use regex here or manual split
-				fix.Latitude = parseDMS(locResp, "Lat")
-				fix.Longitude = parseDMS(locResp, "Lon")
-				fix.HasFix = true
-			} else {
-				log.Println("Error on LOC", err, locResp)
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" || !strings.HasPrefix(line, "$") {
+				continue
 			}
 
-			// 3. Get Satellite Stats (Antenna Strength)
-			satResp, err := queryModem("AT!GPSSATINFO?")
+			sentence, err := nmea.Parse(line)
 			if err != nil {
-				log.Println("Error on GPSSATINFO", err, satResp)
+				mu.Lock()
+				lastErr = err
+				mu.Unlock()
+				log.Println("NMEA parse error:", err, "line:", line)
+				continue
 			}
-			// Simple count of occurrences of "SV:"
-			fix.Satellites = strings.Count(satResp, "SV:")
 
 			mu.Lock()
-			lastFix = fix
+
+			switch s := sentence.(type) {
+			case nmea.GGA:
+				lastFix.Latitude = s.Latitude
+				lastFix.Longitude = s.Longitude
+				lastFix.AltitudeM = s.Altitude
+				lastFix.Satellites = int(s.NumSatellites)
+				lastFix.FixQuality = s.FixQuality
+				lastFix.HasFix = s.FixQuality != nmea.Invalid
+
+			case nmea.RMC:
+				lastFix.Latitude = s.Latitude
+				lastFix.Longitude = s.Longitude
+				lastFix.HasFix = s.Validity == "A"
+				lastFix.SpeedKnots = s.Speed
+				lastFix.SpeedKPH = s.Speed * 1.852
+				lastFix.TrackDeg = s.Course
+
+				if s.Validity == "A" && lastFix.FixQuality == "" {
+					lastFix.FixQuality = "1"
+				} else if s.Validity != "A" {
+					lastFix.FixQuality = "0"
+				}
+
+			case nmea.VTG:
+				lastFix.TrackDeg = s.TrueTrack
+				lastFix.SpeedKnots = s.GroundSpeedKnots
+				lastFix.SpeedKPH = s.GroundSpeedKPH
+			}
+
 			lastErr = nil
 			mu.Unlock()
+		}
 
-			// 4. Poll interval (e.g., 5 seconds)
-			time.Sleep(3 * time.Second)
+		if err := scanner.Err(); err != nil {
+			mu.Lock()
+			lastErr = err
+			mu.Unlock()
+
+			log.Println("GPS scanner error:", err)
 		}
 	}()
 
-	reader := func(ctx context.Context) (GPSFix, error) {
+	reader := func() (GPSFix, error) {
 		mu.RLock()
 		defer mu.RUnlock()
 		return lastFix, lastErr
 	}
 
-	closer := func() { _ = port.Close() }
-
-	return reader, closer, nil
-}
-
-// Simple parser for the DMS format returned by MC7700
-func parseDMS(resp, prefix string) float64 {
-	re := regexp.MustCompile(prefix + `: (\d+) Deg (\d+) Min ([\d.]+) Sec ([NSEW])`)
-	match := re.FindStringSubmatch(resp)
-	if len(match) < 5 {
-		return 0
-	}
-
-	deg, _ := strconv.ParseFloat(match[1], 64)
-	min, _ := strconv.ParseFloat(match[2], 64)
-	sec, _ := strconv.ParseFloat(match[3], 64)
-	dir := match[4]
-
-	dd := deg + (min / 60) + (sec / 3600)
-	if dir == "S" || dir == "W" {
-		dd = dd * -1
-	}
-	return dd
+	return reader, nil
 }
 
 /* ------------------- System & Network ------------------- */
@@ -939,14 +883,13 @@ func parseMeasureVolts(s string) (float64, error) {
 /* ------------------- JSON Log Types ------------------- */
 
 type LogLine struct {
-	TS     string      `json:"ts"`
-	DHT    *DHTReading `json:"dht,omitempty"`
-	PM     *PMSATMData `json:"pm,omitempty"`
-	GPS    *GPSReading `json:"gps,omitempty"`
-	Net    *NetInfo    `json:"net,omitempty"`
-	Sys    *SysInfo    `json:"sys,omitempty"`
-	Power  *PowerInfo  `json:"power,omitempty"` // <— NEW
-	Errors []string    `json:"errors,omitempty"`
+	TimeUnix int64                `json:"time_unix"`
+	TS       string               `json:"ts"`
+	DHT      *HumidityTemperature `json:"dht,omitempty"`
+	PM       *PMSATMData          `json:"pm,omitempty"`
+	GPS      *GPSFix              `json:"gps,omitempty"`
+	Sys      *SystemSnapshot      `json:"sys,omitempty"`
+	Errors   []string             `json:"errors,omitempty"`
 }
 
 type DHTReading struct {
@@ -959,15 +902,6 @@ type DHTReading struct {
 //	PM2_5ugm3 int `json:"pm2.5_ugm3"`
 //	PM10ugm3  int `json:"pm10_ugm3"`
 //}
-
-type GPSReading struct {
-	Lat        float64 `json:"lat"`
-	Lon        float64 `json:"lon"`
-	AltM       float64 `json:"alt_m"`
-	Satellites int     `json:"sats"`
-	FixQuality string  `json:"fix_quality"`
-	HasFix     bool    `json:"has_fix"`
-}
 
 type NetInfo struct {
 	LocalIP  string `json:"local_ip"`
