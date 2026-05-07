@@ -83,7 +83,7 @@ func main() {
 			fmt.Println("Retry GetPMS5003Reader in a parallel thread ...")
 			for {
 				pmReader2, pmConnectErr2 := GetPMS5003Reader(ctx)
-				if pmConnectErr2 != nil {
+				if pmConnectErr2 == nil {
 					pmReader = pmReader2
 					return
 				}
@@ -174,6 +174,13 @@ func main() {
 
 			gpsVal, gpsErr := getGPSReader()
 			if gpsErr != nil {
+				if strings.Contains(strings.ToLower(gpsErr.Error()), "port has been closed") {
+					fmt.Println("GPS port has been closed, attempting to reconnect...")
+					getGPSReader2, gpsConnectErr2 := GetGPSReaderActive(ctx)
+					if gpsConnectErr2 == nil {
+						getGPSReader = getGPSReader2
+					}
+				}
 				addErr("GPS", gpsErr)
 			} else {
 				rec.GPS = &gpsVal
@@ -196,9 +203,8 @@ func main() {
 			fmt.Println(string(recordJson))
 			// Append to Google Sheet (short timeout so we don't stall the 5s loop)
 
-			ctxPost, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err = SubmitToGoogleFormJSONOnly(ctxPost, string(recordJson))
-			cancel()
+			err = SubmitToGoogleFormJSONOnly(ctx, string(recordJson))
+
 			if err != nil {
 				blinkOnce(time.Duration(time.Second * 1))
 				log.Printf("form submit error: %v", err)
@@ -465,6 +471,12 @@ func GetGPSReaderActive(ctx context.Context) (
 		scanner.Buffer(make([]byte, 1024), 64*1024)
 
 		for scanner.Scan() {
+			if lastErr != nil {
+				if strings.Contains(strings.ToLower(lastErr.Error()), "port has been closed") {
+					break
+				}
+			}
+
 			select {
 			case <-ctx.Done():
 				lastErr = ctx.Err()
@@ -960,8 +972,21 @@ func SubmitToGoogleFormJSONOnly(ctx context.Context, jsonStr string) error {
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := http.DefaultClient.Do(req)
+	var googleHTTPClient = &http.Client{
+		Timeout: 35 * time.Second,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DisableKeepAlives:     true,
+			MaxIdleConns:          0,
+			IdleConnTimeout:       5 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 20 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		},
+	}
+	resp, err := googleHTTPClient.Do(req)
 	if err != nil {
+		googleHTTPClient.CloseIdleConnections()
 		return err
 	}
 	defer resp.Body.Close()
