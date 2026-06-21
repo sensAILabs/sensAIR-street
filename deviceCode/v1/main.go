@@ -330,7 +330,7 @@ func GetPMS5003Reader(ctx context.Context) (
 	var (
 		mu        sync.RWMutex
 		latest    PMSATMData
-		lastError error
+		lastError error = fmt.Errorf("PMS: no frame yet")
 	)
 
 	// --- BACKGROUND READER ---
@@ -340,24 +340,28 @@ func GetPMS5003Reader(ctx context.Context) (
 		buf := make([]byte, 1)
 		frame := make([]byte, 32)
 
+		setErr := func(e error) { mu.Lock(); lastError = e; mu.Unlock() }
+
 		for {
 			if ctx.Err() != nil {
-				lastError = ctx.Err()
+				setErr(ctx.Err())
 				return
 			}
-			time.Sleep(time.Second * 1)
+
+			// NO time.Sleep here — port.Read blocks until data arrives
+
 			// find header 0x42
 			if _, err := port.Read(buf); err != nil {
-				lastError = err
+				setErr(err)
 				continue
 			}
 			if buf[0] != 0x42 {
 				continue
 			}
 
-			// check second byte 0x4D
+			// second header byte 0x4D
 			if _, err := port.Read(buf); err != nil {
-				lastError = err
+				setErr(err)
 				continue
 			}
 			if buf[0] != 0x4D {
@@ -367,7 +371,7 @@ func GetPMS5003Reader(ctx context.Context) (
 			// read remaining 30 bytes
 			rest := make([]byte, 30)
 			if _, err := io.ReadFull(port, rest); err != nil {
-				lastError = err
+				setErr(err)
 				continue
 			}
 
@@ -375,27 +379,21 @@ func GetPMS5003Reader(ctx context.Context) (
 			frame[1] = 0x4D
 			copy(frame[2:], rest)
 
-			// checksum validation
+			// checksum
 			var sum uint32
 			for i := 0; i < 30; i++ {
 				sum += uint32(frame[i])
 			}
-			cs := binary.BigEndian.Uint16(frame[30:32])
-			if uint16(sum&0xFFFF) != cs {
-				continue // bad frame
+			if uint16(sum&0xFFFF) != binary.BigEndian.Uint16(frame[30:32]) {
+				continue // bad frame, keep scanning
 			}
 
-			// extract atmospheric values (correct ones)
 			pm1 := binary.BigEndian.Uint16(frame[10:12])
 			pm25 := binary.BigEndian.Uint16(frame[12:14])
 			pm10 := binary.BigEndian.Uint16(frame[14:16])
 
 			mu.Lock()
-			latest = PMSATMData{
-				PM1_0_ATM:  pm1,
-				PM2_5_ATM:  pm25,
-				PM10_0_ATM: pm10,
-			}
+			latest = PMSATMData{PM1_0_ATM: pm1, PM2_5_ATM: pm25, PM10_0_ATM: pm10}
 			lastError = nil
 			mu.Unlock()
 		}
