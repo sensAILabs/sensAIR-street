@@ -633,8 +633,30 @@ def provision_via_at(at):
     if GPS_ENABLE:
         # --- GPS NVRAM: engine enable, SUPL server, autostart ---
         log.info("Configuring GPS in modem NVRAM...")
-        at.query_then_set('AT!CUSTOM="GPSENABLE"', "1", required=True,
-                          label="GPS engine enable (NVRAM)")
+
+        # AT!CUSTOM uses a DIFFERENT grammar:  AT!CUSTOM="NAME",VALUE
+        # (comma, not '='). It also doesn't support '=?'/'?' introspection.
+        # Reading a single custom value uses:  AT!CUSTOM="NAME"
+        # (no value -> returns the current setting).
+        log.info("  → GPS engine enable (AT!CUSTOM=\"GPSENABLE\",1)")
+        # Read current value first. AT!CUSTOM="NAME" (no value) returns the
+        # current setting, e.g.:  !CUSTOM: "GPSENABLE",1
+        current = at.cmd('AT!CUSTOM="GPSENABLE"', required=False)
+        # "enabled" = a line that pairs GPSENABLE with a 1.
+        already_on = re.search(r'GPSENABLE"?\s*,\s*1\b', current) is not None
+        set_resp = at.cmd('AT!CUSTOM="GPSENABLE",1', required=False)
+        if "OK" in set_resp:
+            log.info("    OK ✓")
+        elif already_on:
+            # Some firmwares return ERROR when setting a custom flag to its
+            # existing value. If it already reads as enabled, treat as OK.
+            log.info("    set returned ERROR but value already reads as 1 — OK ✓")
+        else:
+            raise RuntimeError(
+                f"Could not enable GPS engine. set -> {set_resp!r}, "
+                f"current -> {current!r}")
+
+        # These two use the standard '=<value>' grammar.
         at.query_then_set("AT!GPSSUPLURL", f'"{SUPL_SERVER}"', required=True,
                           label="SUPL server (for A-GPS)")
         at.query_then_set("AT!GPSAUTOSTART", GPS_AUTOSTART, required=True,
@@ -967,11 +989,18 @@ def main():
                  f"or {USB_VID}:{PID_QMI}). Check cabling/power.")
     log.info("Current USB composition: %s", pid)
 
-    # Step 1 — clean reset in whatever composition we're in.
-    initial_reset(pid)
-
-    # Re-check (composition shouldn't change, but be safe).
-    pid = lsusb_pid()
+    # Step 1 — clean reset, but ONLY when the modem is in Direct-IP and will
+    # be switched to QMI anyway. If it's already in QMI, skip the reset:
+    # there's a final reset (Step 7) at the end regardless, and an extra
+    # up-front reset here just adds ~30s of re-enumeration + SIM settle for
+    # no benefit on an already-QMI device.
+    if pid == PID_DIRECTIP:
+        initial_reset(pid)
+        pid = lsusb_pid()  # re-check (shouldn't change)
+    else:
+        log.info("[Step 1] Modem already in QMI — skipping initial reset.")
+        # Still give the SIM a moment in case the modem was just powered on.
+        post_reset_settle("pre-provision settle (already QMI)")
 
     # Open AT port appropriate to current composition for Step 4a + Step 2.
     if pid == PID_DIRECTIP:
