@@ -1,0 +1,42 @@
+[Unit]
+Description=MC7700 Sensor & Telemetry Agent
+Documentation=internal
+# Start only after the cellular stack is up, so the app's first publish
+# attempt has a network path. Wants (not Requires) so a slow/absent modem
+# doesn't permanently block the app — it will retry on its own.
+After=ModemManager.service NetworkManager.service network-online.target
+Wants=ModemManager.service NetworkManager.service network-online.target
+
+[Service]
+Type=simple
+
+# Run in-place from the repo directory. __APP_DIR__ is substituted with the
+# real absolute path by provision_modem.py at install time. The Go binary
+# reads ./config.yaml relative to the working dir, so this MUST be the
+# directory that contains both the binary and config.yaml.
+WorkingDirectory=__APP_DIR__
+ExecStart=__APP_DIR__/main
+
+# Field device: run as root for GPIO (gpiochip0), serial ports, and vcgencmd.
+User=root
+
+# Stream stdout AND stderr to log.log alongside the code, appending so logs
+# survive restarts. journald also captures it (journalctl -u mc7700-sensor).
+StandardOutput=append:__APP_DIR__/log.log
+StandardError=append:__APP_DIR__/log.log
+
+# Resilience: always restart on crash/exit, with a short backoff. The app
+# is the whole point of the device, so we never want it to stay down.
+Restart=always
+RestartSec=5
+
+# If the app dies repeatedly, don't hammer — but don't give up either.
+# (0 = no limit on restarts within the interval; tune if you prefer.)
+StartLimitIntervalSec=0
+
+# Give the modem/network a moment on a cold boot before first launch.
+# The app retries internally too, but this reduces noisy early failures.
+ExecStartPre=/bin/sleep 10
+
+[Install]
+WantedBy=multi-user.target

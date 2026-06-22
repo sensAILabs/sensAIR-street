@@ -15,8 +15,10 @@ Flow:
            + NetworkManager connection profile (IPv4, roaming, autoconnect)
   [Step 5] Bring up + verify connectivity bound to the cellular interface
   [Step 6] Enable GPS via ModemManager (NMEA + MS-Based A-GPS)
+  [Step 6b] Install + enable the application systemd service (runs in-place
+            from this repo dir, after ModemManager, logging to ./log.log)
   [Step 7] Final reboot (or shutdown with --shutdown), so first boot proves
-           end-to-end autoconnect + GPS-from-NVRAM.
+           end-to-end autoconnect + GPS-from-NVRAM + app service start.
 
 Design notes:
   - ModemManager and the AT phase cannot coexist on the same ttyUSB.
@@ -92,6 +94,14 @@ GPS_AUTOSTART = f"1,2,255,1000000,{GPS_FIX_RATE_SEC}"
 
 # NetworkManager
 CONN_NAME = "mc7700"
+
+# Application service.
+APP_BINARY      = "main"                       # compiled Go binary in the repo
+APP_SERVICE     = "mc7700-sensor.service"      # unit name we install
+APP_SERVICE_SRC = "mc7700-sensor.service"      # template file alongside this script
+APP_LOG         = "log.log"                    # written in the repo dir
+SYSTEMD_DIR     = "/etc/systemd/system"
+APP_DIR_TOKEN   = "__APP_DIR__"                # placeholder in the template
 
 # Bookkeeping
 STATE_DIR  = "/var/lib/lte-provision"
@@ -252,22 +262,35 @@ def install_dependencies():
 # CLI helpers (mmcli / nmcli / lsusb) via the `sh` library
 # ============================================================
 
-def cli(name, *args, ok_codes=(0,), timeout=60):
-    """Run a CLI via sh. Returns (stdout:str, returncode:int). Logs DEBUG."""
+def cli(name, *args, ok_codes=(0,), timeout=60, check=False):
+    """Run a CLI via sh. Returns (stdout:str, returncode:int).
+
+    ok_codes : exit codes treated as success (not logged as failure).
+    check    : if True, raise RuntimeError on any non-ok exit code. Use this
+               for steps that MUST succeed (e.g. creating the NM connection).
+               When False (default), a failure is logged at ERROR and the
+               exit code is returned for the caller to inspect.
+    """
     fn = getattr(sh_lib, name)
+    pretty = f"{name} {' '.join(map(str, args))}"
     try:
         result = fn(*args, _timeout=timeout, _ok_code=list(ok_codes))
         out = str(result)
-        log.debug("$ %s %s\n%s", name, " ".join(map(str, args)), out.rstrip() or "(no output)")
+        log.debug("$ %s\n%s", pretty, out.rstrip() or "(no output)")
         return out, 0
     except sh_lib.ErrorReturnCode as e:
-        log.debug("$ %s %s -> exit %d\n  stdout: %s\n  stderr: %s",
-                  name, " ".join(map(str, args)),
-                  e.exit_code, e.stdout.decode(errors="ignore").strip(),
-                  e.stderr.decode(errors="ignore").strip())
-        return e.stdout.decode(errors="ignore"), e.exit_code
+        stdout = e.stdout.decode(errors="ignore")
+        stderr = e.stderr.decode(errors="ignore").strip()
+        # A non-ok exit that wasn't in ok_codes is a real failure → ERROR,
+        # not DEBUG, so it's visible without turning on debug logging.
+        log.error("$ %s -> exit %d", pretty, e.exit_code)
+        if stderr:
+            log.error("  stderr: %s", stderr)
+        if check:
+            raise RuntimeError(f"Command failed (exit {e.exit_code}): {pretty}\n{stderr}")
+        return stdout, e.exit_code
     except sh_lib.TimeoutException:
-        log.error("$ %s %s -> TIMED OUT", name, " ".join(map(str, args)))
+        log.error("$ %s -> TIMED OUT", pretty)
         raise
 
 
@@ -572,9 +595,10 @@ def provision_via_at(at):
     at.cmd("AT+CMEE=2")
 
     log.info("Triggering automatic operator selection (AT+COPS=0)...")
-    # Persists in NVRAM regardless; required=False because re-registration
-    # may take longer than COPS_WAIT_SEC in marginal coverage.
-    at.cmd("AT+COPS=0", wait=COPS_WAIT_SEC, required=False)
+    # Strict mode: must return OK. COPS_WAIT_SEC gives ample time for the
+    # command to be accepted (note: OK signals the selection mode was set,
+    # not that registration completed — registration continues async).
+    at.cmd("AT+COPS=0", wait=COPS_WAIT_SEC, required=True)
 
     log.info("Unlocking Sierra engineering commands (AT!ENTERCND)...")
     at.cmd(f'AT!ENTERCND="{CND_PASSWORD}"')
@@ -584,7 +608,7 @@ def provision_via_at(at):
                       label="Band group (07 = North America)")
 
     # --- RAT selection ---
-    at.query_then_set("AT!SELRAT", SELRAT_INDEX, required=False,
+    at.query_then_set("AT!SELRAT", SELRAT_INDEX, required=True,
                       label="RAT (00 = Automatic, LTE preferred + fallback)")
 
     # --- APN (PDP context 1) ---
@@ -609,11 +633,11 @@ def provision_via_at(at):
     if GPS_ENABLE:
         # --- GPS NVRAM: engine enable, SUPL server, autostart ---
         log.info("Configuring GPS in modem NVRAM...")
-        at.query_then_set('AT!CUSTOM="GPSENABLE"', "1", required=False,
+        at.query_then_set('AT!CUSTOM="GPSENABLE"', "1", required=True,
                           label="GPS engine enable (NVRAM)")
-        at.query_then_set("AT!GPSSUPLURL", f'"{SUPL_SERVER}"', required=False,
+        at.query_then_set("AT!GPSSUPLURL", f'"{SUPL_SERVER}"', required=True,
                           label="SUPL server (for A-GPS)")
-        at.query_then_set("AT!GPSAUTOSTART", GPS_AUTOSTART, required=False,
+        at.query_then_set("AT!GPSAUTOSTART", GPS_AUTOSTART, required=True,
                           label="GPS autostart (MS-Based, 5s rate)")
 
     log.info("Final radio/registration snapshot (AT!GSTATUS?)...")
@@ -646,11 +670,11 @@ def ensure_services():
     out, _ = cli("systemctl", "is-active", "dhcpcd", ok_codes=(0, 3))
     if out.strip() == "active":
         log.info("Disabling dhcpcd (conflicts with NetworkManager)...")
-        cli("systemctl", "disable", "--now", "dhcpcd")
+        cli("systemctl", "disable", "--now", "dhcpcd", check=True)
 
     log.info("Enabling ModemManager + NetworkManager services...")
-    cli("systemctl", "enable", "--now", "ModemManager")
-    cli("systemctl", "enable", "--now", "NetworkManager")
+    cli("systemctl", "enable", "--now", "ModemManager", check=True)
+    cli("systemctl", "enable", "--now", "NetworkManager", check=True)
 
 
 def wait_for_modemmanager():
@@ -682,8 +706,16 @@ def log_modem_identity(idx):
 def create_nm_connection():
     banner("[Step 4c] NetworkManager connection profile")
     log.info("Creating connection %r ...", CONN_NAME)
-    # Idempotent: ok if it doesn't exist.
+    # Idempotent: ok if it doesn't exist (exit 10 = "unknown connection").
     cli("nmcli", "connection", "delete", CONN_NAME, ok_codes=(0, 10))
+    # NOTE: IPv4-only is enforced via ipv4.method/ipv6.method below. We do
+    # NOT set 'gsm.ip-type' — that property does not exist in all NM
+    # versions (and your build rejects it). 'ipv6.method disabled' is what
+    # actually prevents a dual-stack PDP request.
+    # check=True: connection creation is critical; if nmcli rejects any
+    # property, fail loudly here instead of silently continuing to the
+    # 'connection up' step (which would then fail with a confusing
+    # "unknown connection" error).
     cli("nmcli", "connection", "add",
         "type", "gsm",
         "con-name", CONN_NAME,
@@ -693,7 +725,12 @@ def create_nm_connection():
         "ipv4.method", "auto",
         "ipv6.method", "disabled",
         "connection.autoconnect", "yes",
-        "connection.autoconnect-retries", "0")
+        "connection.autoconnect-retries", "0",
+        check=True)
+    # Confirm it actually landed in NM's config.
+    _, rc = cli("nmcli", "connection", "show", CONN_NAME, ok_codes=(0, 10))
+    if rc != 0:
+        raise RuntimeError(f"Connection {CONN_NAME!r} was not created.")
     log.info("  Profile created ✓")
 
 
@@ -716,32 +753,38 @@ def find_cellular_iface():
 
 def bring_up_and_test():
     banner("[Step 5] Bring connection up + verify on cellular interface")
-    cli("nmcli", "connection", "up", CONN_NAME, timeout=CONNECT_TIMEOUT)
+    # Strict mode: the connection must come up now. (autoconnect=yes still
+    # applies at runtime, but for provisioning we require a live data path.)
+    cli("nmcli", "connection", "up", CONN_NAME,
+        timeout=CONNECT_TIMEOUT, check=True)
 
     iface = find_cellular_iface()
     if not iface:
-        log.warning("Could not determine cellular interface. Skipping bound ping; "
-                    "profile is set to autoconnect.")
-        return
+        raise RuntimeError(
+            "Could not determine the cellular interface for the active "
+            "connection — cannot verify connectivity.")
 
     log.info("Cellular interface: %s", iface)
 
     # CRITICAL: bind ping to the cellular iface so WiFi can't fake a pass.
-    out, rc = cli("ping", "-c", "3", "-W", "5", "-I", iface, "1.1.1.1", ok_codes=(0, 1, 2))
-    if rc == 0:
-        log.info("Cellular IP connectivity PASSED via %s ✓", iface)
-    else:
-        log.warning("Cellular ping (IP) FAILED on %s. Profile is set to autoconnect "
-                    "but the data path isn't live yet.\n%s", iface, out)
-        return
+    # ping exit codes: 0 = reply, 1 = no reply, 2 = error. Only 0 passes.
+    out, rc = cli("ping", "-c", "3", "-W", "5", "-I", iface, "1.1.1.1",
+                  ok_codes=(0, 1, 2))
+    if rc != 0:
+        raise RuntimeError(
+            f"Cellular IP connectivity FAILED on {iface} (ping 1.1.1.1 "
+            f"returned {rc}). Aborting — the device has no working data path.\n{out}")
+    log.info("Cellular IP connectivity PASSED via %s ✓", iface)
 
-    out, rc = cli("ping", "-c", "2", "-W", "5", "-I", iface, "google.com", ok_codes=(0, 1, 2))
-    if rc == 0:
-        log.info("DNS-over-cellular PASSED ✓")
-    else:
-        log.warning("DNS resolution over cellular failed. If this persists:\n"
-                    "  nmcli connection modify %s ipv4.dns '8.8.8.8 1.1.1.1' "
-                    "ipv4.ignore-auto-dns yes", CONN_NAME)
+    out, rc = cli("ping", "-c", "2", "-W", "5", "-I", iface, "google.com",
+                  ok_codes=(0, 1, 2))
+    if rc != 0:
+        raise RuntimeError(
+            "DNS resolution over cellular FAILED. Aborting. If the carrier "
+            "doesn't push DNS, set static DNS and re-run:\n"
+            f"  nmcli connection modify {CONN_NAME} ipv4.dns '8.8.8.8 1.1.1.1' "
+            "ipv4.ignore-auto-dns yes")
+    log.info("DNS-over-cellular PASSED ✓")
 
 
 # ============================================================
@@ -752,13 +795,83 @@ def enable_gps_mm(idx):
     if not GPS_ENABLE:
         return
     banner("[Step 6] Enabling GPS via ModemManager (NMEA + MS-Based A-GPS)")
-    cli("mmcli", "-m", idx, "--location-enable-agps-msb", "--location-enable-nmea")
-    cli("mmcli", "-m", idx, f"--location-set-supl-server={SUPL_SERVER}")
+    cli("mmcli", "-m", idx, "--location-enable-agps-msb", "--location-enable-nmea", check=True)
+    cli("mmcli", "-m", idx, f"--location-set-supl-server={SUPL_SERVER}", check=True)
     out, _ = cli("mmcli", "-m", idx, "--location-status")
     log.info("Location status:")
     for line in out.splitlines():
         if line.strip():
             log.info("  %s", line.rstrip())
+
+
+# ============================================================
+# Step 6b — Install + enable the application systemd service
+# ============================================================
+
+def script_dir():
+    """Absolute directory of this script — i.e. the in-place repo/clone dir
+    where the compiled binary, config.yaml, and the .service template live."""
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def install_app_service():
+    banner("[Step 6b] Installing application service")
+
+    app_dir   = script_dir()
+    binary    = os.path.join(app_dir, APP_BINARY)
+    template  = os.path.join(app_dir, APP_SERVICE_SRC)
+    dest_unit = os.path.join(SYSTEMD_DIR, APP_SERVICE)
+
+    # Sanity checks — fail clearly if the repo layout isn't what we expect.
+    if not os.path.isfile(binary):
+        raise RuntimeError(
+            f"Compiled binary not found at {binary!r}. The service expects the "
+            f"'{APP_BINARY}' binary alongside this script.")
+    if not os.access(binary, os.X_OK):
+        log.info("Binary not executable; chmod +x %s", binary)
+        os.chmod(binary, 0o755)
+    if not os.path.isfile(template):
+        raise RuntimeError(
+            f"Service template not found at {template!r}. Place "
+            f"'{APP_SERVICE_SRC}' alongside this script.")
+
+    # Read the template and substitute the real absolute repo path for the
+    # __APP_DIR__ placeholder. Done at install time because the clone dir
+    # isn't known when the template is authored.
+    with open(template, "r") as f:
+        unit_text = f.read()
+    if APP_DIR_TOKEN not in unit_text:
+        log.warning("Template has no %s token — installing it as-is.", APP_DIR_TOKEN)
+    unit_text = unit_text.replace(APP_DIR_TOKEN, app_dir)
+
+    log.info("App directory : %s", app_dir)
+    log.info("Binary        : %s", binary)
+    log.info("Log file      : %s", os.path.join(app_dir, APP_LOG))
+    log.info("Unit          : %s", dest_unit)
+
+    # Write the resolved unit into /etc/systemd/system.
+    with open(dest_unit, "w") as f:
+        f.write(unit_text)
+    os.chmod(dest_unit, 0o644)
+
+    # Touch the log file so append redirection has a target with sane
+    # ownership from the first start.
+    log_path = os.path.join(app_dir, APP_LOG)
+    if not os.path.exists(log_path):
+        open(log_path, "a").close()
+
+    # Reload systemd, enable for boot. We DON'T start it now — the final
+    # reboot (Step 7) will start it cleanly after ModemManager, which is the
+    # whole point of ordering it that way. Enabling is enough.
+    cli("systemctl", "daemon-reload", check=True)
+    cli("systemctl", "enable", APP_SERVICE, check=True)
+    log.info("  Service enabled (will start on next boot, after ModemManager) ✓")
+
+    # Show the rendered unit in the log for the record.
+    log.info("Installed unit contents:")
+    for line in unit_text.splitlines():
+        if line.strip() and not line.strip().startswith("#"):
+            log.info("  %s", line)
 
 
 # ============================================================
@@ -888,6 +1001,10 @@ def main():
 
     # Step 6 — GPS enable (after data path is up so SUPL fetch works).
     enable_gps_mm(idx)
+
+    # Step 6b — install + enable the application service so it autostarts
+    # on every boot, ordered after ModemManager.
+    install_app_service()
 
     # Provisioning is functionally complete at this point — write the state
     # flag now, BEFORE the reboot kills our process. Otherwise a re-run after
