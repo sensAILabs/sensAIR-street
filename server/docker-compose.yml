@@ -23,17 +23,16 @@ services:
     container_name: iot-postgres
     restart: unless-stopped
     environment:
+      PGDATA: /home/postgres/pgdata
       POSTGRES_USER: iot
       POSTGRES_PASSWORD: devpassword_change_me
       POSTGRES_DB: telemetry
-      # Where the data lives inside the container (matches the volume below).
-      PGDATA: /var/lib/postgresql/data/pgdata
     ports:
       # Exposed externally for dev convenience (DBeaver/pgAdmin/psql from your
       # laptop). OpenStack security groups gate who can reach it.
       - "5432:5432"
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - postgres-data:/home/postgres/pgdata
       # Init scripts run ONCE, only when the data directory is empty (first
       # boot). They enable the extensions in the telemetry DB.
       - ./init-db:/docker-entrypoint-initdb.d:ro
