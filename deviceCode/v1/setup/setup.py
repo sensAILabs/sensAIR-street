@@ -689,7 +689,6 @@ def create_nm_connection():
         "con-name", CONN_NAME,
         "ifname", "*",
         "apn", APN,
-        "gsm.ip-type", "ipv4",
         "gsm.home-only", "no",
         "ipv4.method", "auto",
         "ipv6.method", "disabled",
