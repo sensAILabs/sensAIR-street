@@ -6,8 +6,8 @@ dhtSensorType: ""
 ledPinName: 17
 
 PMPinName: "/dev/ttyS0"
-gpsPortName: "/dev/ttyACM0"
-gpsPortNameAlt: "/dev/ttyACM1"
+gpsPortName: "/dev/ttyUSB1"
+gpsPortNameAlt: "/dev/ttyUSB1"
 
 
 sendRateSecond: 5
