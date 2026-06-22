@@ -23,7 +23,6 @@ services:
     container_name: iot-postgres
     restart: unless-stopped
     environment:
-      PGDATA: /home/postgres/pgdata
       POSTGRES_USER: iot
       POSTGRES_PASSWORD: devpassword_change_me
       POSTGRES_DB: telemetry
@@ -32,7 +31,7 @@ services:
       # laptop). OpenStack security groups gate who can reach it.
       - "5432:5432"
     volumes:
-      - postgres-data:/home/postgres/pgdata
+      - postgres-data:/var/lib/postgresql/data/
       # Init scripts run ONCE, only when the data directory is empty (first
       # boot). They enable the extensions in the telemetry DB.
       - ./init-db:/docker-entrypoint-initdb.d:ro
