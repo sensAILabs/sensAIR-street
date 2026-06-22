@@ -749,10 +749,12 @@ def create_nm_connection():
         "connection.autoconnect", "yes",
         "connection.autoconnect-retries", "0",
         check=True)
-    # Confirm it actually landed in NM's config.
-    # _, rc = cli("nmcli", "connection", "show", CONN_NAME, ok_codes=(0, 10))
-    # if rc != 0:
-    #     raise RuntimeError(f"Connection {CONN_NAME!r} was not created.")
+    # No post-add 'connection show' needed: check=True above already makes
+    # a failed 'add' raise. nmcli does not return success for a failed add,
+    # so if we got here the profile exists. (A 'connection show' here would
+    # only read the on-disk profile — fast in principle — but right after
+    # 'systemctl enable --now NetworkManager' the D-Bus can be briefly busy,
+    # so we avoid an unnecessary call that could stall.)
     log.info("  Profile created ✓")
 
 
@@ -813,13 +815,74 @@ def bring_up_and_test():
 # Step 6 — GPS via ModemManager
 # ============================================================
 
+def _mmcli_location_help():
+    """Return the set of --location-* flags this mmcli build supports."""
+    out, _ = cli("mmcli", "--help-location", ok_codes=(0, 1))
+    if not out.strip():
+        # Older mmcli puts location flags under the main --help.
+        out, _ = cli("mmcli", "--help-all", ok_codes=(0, 1))
+    flags = set(re.findall(r"--location-[a-z0-9-]+", out))
+    log.debug("mmcli supports location flags: %s", ", ".join(sorted(flags)) or "(none found)")
+    return flags
+
+
 def enable_gps_mm(idx):
     if not GPS_ENABLE:
         return
     banner("[Step 6] Enabling GPS via ModemManager (NMEA + MS-Based A-GPS)")
-    cli("mmcli", "-m", idx, "--location-enable-agps-msb", "--location-enable-nmea", check=True)
-    cli("mmcli", "-m", idx, f"--location-set-supl-server={SUPL_SERVER}", check=True)
-    out, _ = cli("mmcli", "-m", idx, "--location-status")
+
+    # IMPORTANT: the GPS engine + NMEA stream already autostart from the
+    # modem's NVRAM (AT!GPSAUTOSTART set in Step 4a). These mmcli calls only
+    # tell ModemManager to EXPOSE that data via its API (mmcli --location-get).
+    # Flag names vary by MM version, so we detect what's supported instead of
+    # hardcoding — and we DON'T hard-fail if a flag is missing, because GPS
+    # still works at the modem level regardless.
+
+    supported = _mmcli_location_help()
+
+    # Candidate flags, in order of preference. We pick the first supported
+    # name for each capability.
+    nmea_candidates = ["--location-enable-gps-nmea", "--location-enable-nmea"]
+    agps_candidates = ["--location-enable-agps-msb", "--location-enable-agps-msa",
+                       "--location-enable-agps", "--location-enable-msb"]
+
+    actions = []
+    nmea_flag = next((f for f in nmea_candidates if f in supported), None)
+    if nmea_flag:
+        actions.append(nmea_flag)
+    else:
+        log.warning("  No NMEA enable flag supported by this mmcli — skipping. "
+                    "(GPS NMEA still autostarts from modem NVRAM.)")
+
+    agps_flag = next((f for f in agps_candidates if f in supported), None)
+    if agps_flag:
+        actions.append(agps_flag)
+    else:
+        log.warning("  No A-GPS enable flag supported by this mmcli — skipping. "
+                    "(SUPL/A-GPS still configured in modem NVRAM.)")
+
+    if actions:
+        log.info("  Enabling location via: %s", " ".join(actions))
+        # Not check=True: a failure here doesn't break GPS (NVRAM owns it).
+        _, rc = cli("mmcli", "-m", idx, *actions, ok_codes=(0,))
+        if rc != 0:
+            log.warning("  mmcli location-enable returned %d. GPS still works "
+                        "via NVRAM autostart; MM API exposure may be limited.", rc)
+    else:
+        log.warning("  No usable location-enable flags; relying entirely on "
+                    "modem NVRAM autostart for GPS.")
+
+    # SUPL server (only if the flag exists).
+    if "--location-set-supl-server" in supported:
+        _, rc = cli("mmcli", "-m", idx,
+                    f"--location-set-supl-server={SUPL_SERVER}", ok_codes=(0, 1))
+        if rc != 0:
+            log.warning("  Could not set SUPL via mmcli (already set in NVRAM).")
+    else:
+        log.info("  (mmcli has no SUPL flag; SUPL already set in modem NVRAM.)")
+
+    # Always show final status for the record.
+    out, _ = cli("mmcli", "-m", idx, "--location-status", ok_codes=(0, 1))
     log.info("Location status:")
     for line in out.splitlines():
         if line.strip():
