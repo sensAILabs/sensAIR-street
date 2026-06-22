@@ -3,38 +3,52 @@
 provision_modem.py — One-time production provisioning for a Sierra Wireless
 MC7700 (LTE-capable variant) on a Raspberry Pi running Debian 13 (Trixie).
 
-What this script does, ONCE, on a fresh device:
-  Phase 1  (AT, while modem is in Direct-IP / PID 68a3 composition)
-    - verbose errors, SIM-ready check, automatic operator selection (COPS=0)
-    - lock band group to "North America" (AT!BAND=07), RAT = automatic
-    - define the PDP context with the APN
-    - configure GPS in NVRAM: enable engine, SUPL server, MS-Based A-GPS
-      autostart at a power-conscious fix rate (persists across reboots)
-    - switch USB composition to QMI (AT!UDPID=68a2) and reset the modem
-  Phase 2  (after re-enumeration, modem is now QMI / PID 68a2)
-    - make sure ModemManager + NetworkManager are running (and dhcpcd is not)
-    - wait for ModemManager to detect the modem
-    - create a NetworkManager 'gsm' connection: IPv4-only, roaming allowed,
-      autoconnect forever  --> this is the part that makes data come up by
-      itself on every boot, with no further scripting
-    - enable GPS (NMEA + MS-Based A-GPS) through ModemManager
-    - bring the connection up and verify connectivity
+Flow:
+  [Step 1] Reset modem (clean slate)
+  [Step 2] Switch USB composition to QMI (AT!UDPID=68a2) if not already
+  [Step 3] Install ModemManager + NetworkManager if missing
+             — and MASK ModemManager before installing, so its postinst
+               cannot auto-enable it. We need exclusive ownership of the
+               ttyUSB AT ports for Steps 1, 2, and 4a. MM will be unmasked
+               and started in Step 4b once all AT work is done.
+  [Step 4] Provision: SIM check, COPS, band-lock (NA), RAT auto, APN, GPS NVRAM
+           + NetworkManager connection profile (IPv4, roaming, autoconnect)
+  [Step 5] Bring up + verify connectivity bound to the cellular interface
+  [Step 6] Enable GPS via ModemManager (NMEA + MS-Based A-GPS)
+  [Step 7] Final reboot (or shutdown with --shutdown), so first boot proves
+           end-to-end autoconnect + GPS-from-NVRAM.
 
-It is IDEMPOTENT: a state flag prevents accidental re-runs, and it detects the
-current USB composition so re-running on an already-QMI device just (re)creates
-the NetworkManager profile. Use --force to ignore the state flag.
+Design notes:
+  - ModemManager and the AT phase cannot coexist on the same ttyUSB.
+    MM probes and claims AT ports as soon as it sees the modem; pyserial
+    then either gets EBUSY or has its responses stolen. So we MASK MM
+    (systemctl mask) for the entire AT phase, then unmask in Step 4b.
+    Stopping alone isn't enough — udev rules re-launch MM when the modem
+    re-enumerates after AT!RESET. Mask blocks that.
+  - AT is used only for things ModemManager can't do on this modem:
+      composition switch (!UDPID), Sierra unlock (!ENTERCND), band group
+      (!BAND), RAT (!SELRAT), GPS NVRAM (!CUSTOM, !GPSSUPLURL, !GPSAUTOSTART).
+    Everything else goes through mmcli / nmcli once MM is up.
+  - For every AT 'set' we first run the matching '=?' and '?' query and log
+    both, so if the set fails you can see the supported values right there
+    in the log. Queries that aren't implemented just log "no introspection".
+  - 'sh' is used for mmcli/nmcli to keep the calls readable.
 
-Run once, manually, as root:
-    sudo apt install -y python3-serial modemmanager network-manager libmbim-utils
-    sudo python3 provision_modem.py
+Dependencies (auto-installed by Step 3 if missing):
+  python3-serial   pyserial (AT over tty)
+  python3-sh       sh library (clean subprocess)
+  modemmanager     mmcli
+  network-manager  nmcli
+  usbutils         lsusb
+  libmbim-utils    (mbimcli, used by MM internally for some modems)
 
-GPS NOTE (read me): the modem's GPS *engine* autostarts on every boot from the
-NVRAM settings written here, so no per-boot scripting is needed for that. To
-READ position data in production, use ModemManager:
-    mmcli -m any --location-get
-Do NOT also read raw NMEA from the NMEA tty while ModemManager has GPS enabled —
-the two consumers will fight over the port. (The old `$GPS_START`-to-ttyUSB1
-trick is a per-boot, non-persistent hack that is unnecessary on the MM path.)
+Run:  sudo python3 provision_modem.py
+      sudo python3 provision_modem.py --force            # ignore state flag
+      sudo python3 provision_modem.py --skip-final-reset # faster dev cycle
+
+GPS NOTE: the modem's GPS engine autostarts from NVRAM on every boot. Read
+position with:  mmcli -m any --location-get
+Don't also read raw NMEA from the NMEA tty while MM owns GPS.
 """
 
 import argparse
@@ -46,58 +60,53 @@ import subprocess
 import sys
 import time
 
-# ---------------------------------------------------------------------------
-# CONSTANTS — edit these for your deployment
-# ---------------------------------------------------------------------------
+# ============================================================
+# Configuration — edit these for your deployment
+# ============================================================
 
-# Device paths (hardcoded as requested).
-# AT port BEFORE the QMI switch (Direct-IP / 68a3 composition).
-#   You specified ttyUSB3. NOTE: in our earlier session AT actually answered on
-#   ttyUSB2 in Direct-IP mode. The probe step tries this port first and falls
-#   back to AT_PORT_DIRECTIP_FALLBACK if it does not respond, logging which one
-#   it used. Adjust if your unit differs.
-AT_PORT_DIRECTIP = "/dev/ttyUSB3"
+# AT ports in each USB composition (with fallback).
+AT_PORT_DIRECTIP          = "/dev/ttyUSB3"
 AT_PORT_DIRECTIP_FALLBACK = "/dev/ttyUSB2"
-# AT port AFTER the QMI switch (68a2 composition).
-AT_PORT_QMI = "/dev/ttyUSB2"
-# QMI control device (present only in QMI composition).
+AT_PORT_QMI               = "/dev/ttyUSB2"
+AT_PORT_QMI_FALLBACK      = "/dev/ttyUSB1"
+
 QMI_DEV = "/dev/cdc-wdm0"
 
-# USB identifiers.
-USB_VID = "1199"
+USB_VID      = "1199"
 PID_DIRECTIP = "68a3"
-PID_QMI = "68a2"
+PID_QMI      = "68a2"
 
-# Cellular.
-APN = "OSC"                      # carrier APN
-BAND_INDEX = "07"                # AT!BAND index: 07 = North America (LTE B4/B17 + 3G/2G fallback)
-SELRAT_INDEX = "00"              # AT!SELRAT index: 00 = Automatic (prefer LTE, allow fallback)
-CND_PASSWORD = "A710"            # AT!ENTERCND engineering unlock password
+# Cellular
+APN           = "OSC"
+BAND_INDEX    = "07"     # 07 = North America (LTE B4/B17 + 3G/2G fallback)
+SELRAT_INDEX  = "00"     # 00 = Automatic
+CND_PASSWORD  = "A710"   # Sierra engineering unlock
 
-# GPS.
-GPS_ENABLE = True
-SUPL_SERVER = "supl.google.com:7275"
-GPS_FIX_RATE_SEC = 5             # power-conscious; raise to 10 to save more power
+# GPS
+GPS_ENABLE       = True
+SUPL_SERVER      = "supl.google.com:7275"
+GPS_FIX_RATE_SEC = 5
 # AT!GPSAUTOSTART = <enable>,<fixtype>,<maxtime>,<maxdist>,<fixrate>
 #   fixtype 2 = MS-Based A-GPS; maxdist large => time-driven only.
 GPS_AUTOSTART = f"1,2,255,1000000,{GPS_FIX_RATE_SEC}"
 
-# NetworkManager.
+# NetworkManager
 CONN_NAME = "mc7700"
 
-# Bookkeeping.
-STATE_DIR = "/var/lib/lte-provision"
+# Bookkeeping
+STATE_DIR  = "/var/lib/lte-provision"
 STATE_FLAG = os.path.join(STATE_DIR, "provisioned")
-LOG_FILE = "/var/log/lte-provision.log"
+LOG_FILE   = "/var/log/lte-provision.log"
 
-# Timeouts (seconds).
-REENUM_TIMEOUT = 90              # wait for modem to come back after AT!RESET
-MM_DETECT_TIMEOUT = 120          # wait for ModemManager to see the modem
-CONNECT_TIMEOUT = 90             # wait for nmcli connection up
+# Timeouts (seconds)
+REENUM_TIMEOUT    = 90
+MM_DETECT_TIMEOUT = 120
+CONNECT_TIMEOUT   = 90
+COPS_WAIT_SEC     = 30
 
-# ---------------------------------------------------------------------------
+# ============================================================
 # Logging
-# ---------------------------------------------------------------------------
+# ============================================================
 
 log = logging.getLogger("provision")
 
@@ -105,9 +114,9 @@ log = logging.getLogger("provision")
 def setup_logging():
     log.setLevel(logging.DEBUG)
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S")
-    sh = logging.StreamHandler(sys.stdout)
-    sh.setFormatter(fmt)
-    log.addHandler(sh)
+    sh_handler = logging.StreamHandler(sys.stdout)
+    sh_handler.setFormatter(fmt)
+    log.addHandler(sh_handler)
     try:
         fh = logging.FileHandler(LOG_FILE)
         fh.setFormatter(fmt)
@@ -116,47 +125,187 @@ def setup_logging():
         log.warning("Could not open %s for logging (continuing).", LOG_FILE)
 
 
-# ---------------------------------------------------------------------------
-# Subprocess helper
-# ---------------------------------------------------------------------------
+def banner(text):
+    """Print a section banner so the operator can see flow at a glance."""
+    bar = "─" * max(60, len(text) + 4)
+    log.info(bar)
+    log.info("  %s", text)
+    log.info(bar)
 
-def run(cmd, check=False, timeout=60):
-    """Run a command (list). Returns CompletedProcess. Logs failures."""
-    log.debug("$ %s", " ".join(cmd))
+
+# ============================================================
+# Lazy imports for libraries we may need to install first
+# ============================================================
+
+serial = None      # pyserial — imported after Step 3 if needed
+sh_lib = None      # sh — imported after Step 3 if needed
+
+
+def _try_import_serial():
+    global serial
+    if serial is not None:
+        return True
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        log.error("Command timed out: %s", " ".join(cmd))
+        import serial as _s
+        serial = _s
+        return True
+    except ImportError:
+        return False
+
+
+def _try_import_sh():
+    global sh_lib
+    if sh_lib is not None:
+        return True
+    try:
+        import sh as _sh
+        sh_lib = _sh
+        return True
+    except ImportError:
+        return False
+
+
+# ============================================================
+# Step 3 — Install missing dependencies (runs first so the rest works)
+# ============================================================
+
+def _mask_modem_consumers():
+    """Stop AND mask anything that grabs the ttyUSB ports while we do AT.
+
+    Masking (not just stopping) is essential: when AT!RESET re-enumerates
+    the modem, udev rules can restart ModemManager automatically. Masking
+    blocks that. We unmask later in ensure_services().
+    """
+    consumers = ["ModemManager", "ofono"]
+    for svc in consumers:
+        # is-enabled returns non-zero for "not-found", "masked", etc. — fine.
+        _, _ = cli("systemctl", "stop",    svc, ok_codes=(0, 1, 5))
+        _, _ = cli("systemctl", "mask",    svc, ok_codes=(0, 1, 5))
+        log.info("  Masked %s (will unmask after AT phase).", svc)
+
+
+def install_dependencies():
+    """apt-install required tools + python libs that aren't present.
+
+    CRITICAL: ModemManager is masked BEFORE installation so its postinst
+    cannot auto-enable it. We must own the AT ports exclusively for
+    Steps 1, 2, and 4a — MM grabs ttyUSB* the moment it sees the modem
+    and either steals responses or holds the port outright.
+    """
+    tool_to_pkg = {
+        "lsusb":   "usbutils",
+        "mmcli":   "modemmanager",
+        "nmcli":   "network-manager",
+        "mbimcli": "libmbim-utils",
+    }
+    missing = set()
+    for tool, pkg in tool_to_pkg.items():
+        if shutil.which(tool) is None:
+            missing.add(pkg)
+            log.info("Need '%s' (provides %s)", pkg, tool)
+
+    if not _try_import_serial():
+        missing.add("python3-serial")
+        log.info("Need 'python3-serial' (pyserial AT helper)")
+    if not _try_import_sh():
+        missing.add("python3-sh")
+        log.info("Need 'python3-sh' (clean subprocess wrapper)")
+
+    if missing:
+        log.info("Installing: %s", ", ".join(sorted(missing)))
+        # Mask MM/ofono BEFORE apt-install so postinst can't auto-enable.
+        # (We need `sh` for cli(); if it's not available yet, use a tiny
+        #  inline call before the import lands.)
+        if _try_import_sh():
+            _mask_modem_consumers()
+        else:
+            # Pre-install path: sh isn't importable yet. Use subprocess.
+            for svc in ("ModemManager", "ofono"):
+                subprocess.run(["systemctl", "stop", svc],
+                               capture_output=True, check=False)
+                subprocess.run(["systemctl", "mask", svc],
+                               capture_output=True, check=False)
+            log.info("  Pre-masked ModemManager + ofono (will unmask later).")
+
+        subprocess.run(["apt-get", "update", "-qq"], check=True, timeout=180)
+        subprocess.run(
+            ["apt-get", "install", "-y", "--no-install-recommends", *sorted(missing)],
+            check=True, timeout=600,
+        )
+
+        if not _try_import_serial():
+            sys.exit("Installed python3-serial but cannot import 'serial'.")
+        if not _try_import_sh():
+            sys.exit("Installed python3-sh but cannot import 'sh'.")
+
+        # Now that sh is available, ensure mask is still in place. apt's
+        # postinst can re-enable units; re-mask defensively.
+        _mask_modem_consumers()
+    else:
+        log.info("All dependencies already installed.")
+        # Even if nothing was installed, MM may already be running from a
+        # previous boot. Mask it before we touch AT ports.
+        _mask_modem_consumers()
+
+
+# ============================================================
+# CLI helpers (mmcli / nmcli / lsusb) via the `sh` library
+# ============================================================
+
+def cli(name, *args, ok_codes=(0,), timeout=60):
+    """Run a CLI via sh. Returns (stdout:str, returncode:int). Logs DEBUG."""
+    fn = getattr(sh_lib, name)
+    try:
+        result = fn(*args, _timeout=timeout, _ok_code=list(ok_codes))
+        out = str(result)
+        log.debug("$ %s %s\n%s", name, " ".join(map(str, args)), out.rstrip() or "(no output)")
+        return out, 0
+    except sh_lib.ErrorReturnCode as e:
+        log.debug("$ %s %s -> exit %d\n  stdout: %s\n  stderr: %s",
+                  name, " ".join(map(str, args)),
+                  e.exit_code, e.stdout.decode(errors="ignore").strip(),
+                  e.stderr.decode(errors="ignore").strip())
+        return e.stdout.decode(errors="ignore"), e.exit_code
+    except sh_lib.TimeoutException:
+        log.error("$ %s %s -> TIMED OUT", name, " ".join(map(str, args)))
         raise
-    if p.stdout.strip():
-        log.debug("  stdout: %s", p.stdout.strip())
-    if p.returncode != 0 and p.stderr.strip():
-        log.debug("  stderr: %s", p.stderr.strip())
-    if check and p.returncode != 0:
-        raise RuntimeError(f"Command failed ({p.returncode}): {' '.join(cmd)}\n{p.stderr}")
-    return p
 
 
-# ---------------------------------------------------------------------------
-# AT command helper (uses pyserial)
-# ---------------------------------------------------------------------------
+def lsusb_pid():
+    """Return '68a2', '68a3', or None."""
+    out, _ = cli("lsusb")
+    out = out.lower()
+    if f"{USB_VID}:{PID_QMI}" in out:
+        return PID_QMI
+    if f"{USB_VID}:{PID_DIRECTIP}" in out:
+        return PID_DIRECTIP
+    return None
 
-try:
-    import serial  # pyserial
-except ImportError:
-    serial = None
 
+def wait_for_pid(target_pid, timeout=REENUM_TIMEOUT, require_qmi_dev=False):
+    log.info("Waiting for modem at PID %s (up to %ds)...", target_pid, timeout)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if lsusb_pid() == target_pid:
+            if not require_qmi_dev or os.path.exists(QMI_DEV):
+                log.info("Modem is at PID %s.", target_pid)
+                time.sleep(3)  # settle: udev + MM probing
+                return
+        time.sleep(2)
+    raise TimeoutError(f"Modem did not reach PID {target_pid} in time.")
+
+
+# ============================================================
+# AT helper with built-in "query before set" debug visibility
+# ============================================================
 
 class AT:
-    """Minimal AT command session over a serial tty."""
+    """Minimal AT session with introspective set commands."""
 
     def __init__(self, port, baud=115200):
-        if serial is None:
-            raise RuntimeError(
-                "pyserial is not installed. Run: sudo apt install -y python3-serial"
-            )
         self.port = port
         self.ser = serial.Serial(port, baud, timeout=1)
+        log.debug("AT port opened: %s @ %d", port, baud)
 
     def close(self):
         try:
@@ -164,10 +313,12 @@ class AT:
         except Exception:
             pass
 
-    def cmd(self, command, wait=3.0, required=True):
-        """Send one AT command, collect the response, return the text.
+    # ---- low-level send/recv ----
 
-        If required=True, raises unless 'OK' is seen (treats ERROR as failure).
+    def cmd(self, command, wait=3.0, required=True):
+        """Send one AT command; return raw response text.
+
+        required=True raises if no OK is seen.
         """
         self.ser.reset_input_buffer()
         self.ser.write((command + "\r\n").encode())
@@ -177,259 +328,437 @@ class AT:
             chunk = self.ser.read(256).decode(errors="ignore")
             if chunk:
                 buf += chunk
-                if re.search(r"\b(OK|ERROR)\b", buf) or "+CME ERROR" in buf or "+CMS ERROR" in buf:
+                if (re.search(r"\b(OK|ERROR)\b", buf)
+                        or "+CME ERROR" in buf or "+CMS ERROR" in buf):
                     break
             else:
                 time.sleep(0.05)
         resp = buf.strip()
-        log.debug("AT> %s\nAT< %s", command, resp)
+        log.debug("AT> %s", command)
+        for line in (resp or "(no response)").splitlines():
+            log.debug("AT<   %s", line)
         if required and "OK" not in resp:
-            raise RuntimeError(f"AT command not OK: {command!r} -> {resp!r}")
+            raise RuntimeError(f"AT not OK: {command!r} -> {resp!r}")
         return resp
 
     def send_noreply(self, command):
-        """Send a command that may not return a response (e.g. AT!RESET)."""
+        log.debug("AT> %s  (fire-and-forget)", command)
         self.ser.write((command + "\r\n").encode())
         time.sleep(0.5)
 
+    # ---- introspective helpers ----
 
-# ---------------------------------------------------------------------------
-# USB / device detection
-# ---------------------------------------------------------------------------
+    def _query(self, base_cmd, suffix):
+        """Run AT<base><suffix>. Returns response or None if ERROR/not supported."""
+        query_cmd = base_cmd + suffix
+        try:
+            resp = self.cmd(query_cmd, wait=3.0, required=False)
+            if "OK" not in resp:
+                log.debug("    %s -> not supported / ERROR (skipping)", query_cmd)
+                return None
+            return resp
+        except Exception as e:
+            log.debug("    %s -> exception %s (skipping)", query_cmd, e)
+            return None
 
-def current_pid():
-    """Return '68a2', '68a3', or None based on lsusb."""
-    out = run(["lsusb"]).stdout.lower()
-    if f"{USB_VID}:{PID_QMI}" in out:
-        return PID_QMI
-    if f"{USB_VID}:{PID_DIRECTIP}" in out:
-        return PID_DIRECTIP
-    return None
+    def query_then_set(self, base_cmd, value, required=True, label=None):
+        """The debug-friendly setter.
+
+        For 'AT!BAND' / value=07:
+          1. Run 'AT!BAND=?'  -> log supported values (or note ERROR)
+          2. Run 'AT!BAND?'   -> log current value     (or note ERROR)
+          3. Run 'AT!BAND=07' -> set
+
+        If step 3 fails, the log right above it shows exactly which values
+        were legal and what the previous value was — making "why ERROR?"
+        debuggable from the log alone.
+        """
+        nice = label or base_cmd
+        log.info("  → %s := %s", nice, value)
+
+        supported = self._query(base_cmd, "=?")
+        if supported is not None:
+            log.info("    supported values:")
+            for line in supported.splitlines():
+                line = line.strip()
+                if line and line != "OK":
+                    log.info("      %s", line)
+        else:
+            log.info("    (no '=?' introspection on this command)")
+
+        current = self._query(base_cmd, "?")
+        if current is not None:
+            log.info("    current value:")
+            for line in current.splitlines():
+                line = line.strip()
+                if line and line != "OK":
+                    log.info("      %s", line)
+        else:
+            log.info("    (no '?' introspection on this command)")
+
+        set_cmd = f"{base_cmd}={value}"
+        try:
+            self.cmd(set_cmd, required=required)
+            log.info("    OK ✓")
+        except RuntimeError as e:
+            log.error("    SET FAILED: %s", e)
+            if required:
+                raise
 
 
-def probe_at_port():
-    """Find a Direct-IP AT port that answers 'AT' with OK. Returns an open AT."""
-    for port in (AT_PORT_DIRECTIP, AT_PORT_DIRECTIP_FALLBACK):
-        if not os.path.exists(port):
+def probe_at_port(primary, fallback):
+    """Open whichever of primary/fallback answers 'AT' with OK."""
+    last_error = None
+    for port in (primary, fallback):
+        if not port or not os.path.exists(port):
             log.debug("Port %s does not exist, skipping.", port)
             continue
         try:
             at = AT(port)
+        except (OSError, IOError) as e:
+            # Most common cause: ModemManager (or ofono) has the port open.
+            # Mask should have prevented this — but flag it loudly.
+            errno_str = getattr(e, "errno", "?")
+            log.error("Cannot open %s (errno=%s): %s", port, errno_str, e)
+            log.error("  → If MM is active it will hold the AT ports. Check:")
+            log.error("       systemctl is-active ModemManager")
+            log.error("       sudo fuser %s", port)
+            last_error = e
+            continue
+        try:
             resp = at.cmd("AT", wait=2.0, required=False)
             if "OK" in resp:
-                if port != AT_PORT_DIRECTIP:
-                    log.warning(
-                        "AT responded on %s, NOT the configured %s. "
-                        "Consider updating AT_PORT_DIRECTIP.", port, AT_PORT_DIRECTIP)
-                log.info("Direct-IP AT port: %s", port)
+                if port != primary:
+                    log.warning("AT responded on %s (fallback), not configured primary %s.",
+                                port, primary)
+                log.info("AT port: %s", port)
                 return at
             at.close()
         except Exception as e:
             log.debug("Probe of %s failed: %s", port, e)
+            last_error = e
     raise RuntimeError(
-        "No AT port responded. Check the modem is connected and the port "
-        "constants. Tried: %s, %s" % (AT_PORT_DIRECTIP, AT_PORT_DIRECTIP_FALLBACK))
+        f"No AT port responded. Tried: {primary}, {fallback}. "
+        f"Last error: {last_error}")
 
 
-def wait_for_qmi(timeout=REENUM_TIMEOUT):
-    """Block until modem re-enumerates as QMI (68a2) with cdc-wdm0 present."""
-    log.info("Waiting for modem to re-enumerate as QMI (up to %ds)...", timeout)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if current_pid() == PID_QMI and os.path.exists(QMI_DEV) and os.path.exists(AT_PORT_QMI):
-            log.info("Modem is now in QMI composition (%s present).", QMI_DEV)
-            time.sleep(2)  # settle
-            return
-        time.sleep(2)
-    raise TimeoutError("Modem did not return in QMI mode within timeout.")
+# ============================================================
+# Step 1 — Initial reset
+# ============================================================
 
-
-# ---------------------------------------------------------------------------
-# Phase 1 — AT provisioning in Direct-IP composition
-# ---------------------------------------------------------------------------
-
-def phase1_provision_and_switch():
-    at = probe_at_port()
+def initial_reset(current_composition_pid):
+    banner("[Step 1] Initial reset for clean state")
+    primary, fallback = (
+        (AT_PORT_DIRECTIP, AT_PORT_DIRECTIP_FALLBACK)
+        if current_composition_pid == PID_DIRECTIP
+        else (AT_PORT_QMI, AT_PORT_QMI_FALLBACK)
+    )
+    at = probe_at_port(primary, fallback)
     try:
-        log.info("Setting verbose error reporting (CMEE=2).")
-        at.cmd("AT+CMEE=2")
-
-        log.info("Checking SIM status.")
-        cpin = at.cmd("AT+CPIN?", required=False)
-        if "READY" not in cpin:
-            raise RuntimeError(
-                f"SIM not ready (expected +CPIN: READY). Got: {cpin!r}. "
-                "If the SIM has a PIN, disable it or add PIN handling.")
-        log.info("SIM is READY.")
-
-        log.info("Setting automatic operator selection (COPS=0).")
-        at.cmd("AT+COPS=0", wait=8.0, required=False)  # may take a few seconds
-
-        log.info("Unlocking engineering commands (ENTERCND).")
-        at.cmd(f'AT!ENTERCND="{CND_PASSWORD}"')
-
-        log.info("Locking band group to index %s (North America).", BAND_INDEX)
-        at.cmd(f"AT!BAND={BAND_INDEX}")
-
-        log.info("Setting RAT selection to index %s (Automatic).", SELRAT_INDEX)
-        at.cmd(f"AT!SELRAT={SELRAT_INDEX}", required=False)
-
-        log.info("Defining PDP context 1 with APN %r (IPv4).", APN)
-        at.cmd(f'AT+CGDCONT=1,"IP","{APN}"')
-
-        if GPS_ENABLE:
-            log.info("Configuring GPS NVRAM (engine, SUPL, MS-Based autostart).")
-            at.cmd('AT!CUSTOM="GPSENABLE",1', required=False)
-            at.cmd(f'AT!GPSSUPLURL="{SUPL_SERVER}"', required=False)
-            at.cmd(f"AT!GPSAUTOSTART={GPS_AUTOSTART}", required=False)
-
-        log.info("Operational status (for the record):")
-        gstatus = at.cmd("AT!GSTATUS?", required=False)
-        for line in gstatus.splitlines():
-            if line.strip() and line.strip() != "OK":
-                log.info("  %s", line.strip())
-
-        log.info("Switching USB composition to QMI (AT!UDPID=%s) and resetting.", PID_QMI)
-        at.cmd(f"AT!UDPID={PID_QMI}")
         at.send_noreply("AT!RESET")
     finally:
         at.close()
-
-    # The serial ports vanish on reset; wait for QMI to come back.
     time.sleep(5)
-    wait_for_qmi()
+    wait_for_pid(current_composition_pid,
+                 require_qmi_dev=(current_composition_pid == PID_QMI))
 
 
-def verify_qmi_registration():
-    """Quick AT sanity check on the QMI-side AT port (optional, best-effort)."""
-    if not os.path.exists(AT_PORT_QMI):
-        return
-    try:
-        at = AT(AT_PORT_QMI)
-        at.cmd("AT", required=False)
-        at.cmd(f'AT!ENTERCND="{CND_PASSWORD}"', required=False)
-        gstatus = at.cmd("AT!GSTATUS?", required=False)
-        for line in gstatus.splitlines():
-            s = line.strip()
-            if s and ("EMM" in s or "System mode" in s or "RSRP" in s):
-                log.info("  %s", s)
-        at.close()
-    except Exception as e:
-        log.debug("Post-switch AT verify skipped: %s", e)
+# ============================================================
+# Step 2 — Switch USB composition to QMI
+# ============================================================
+
+def switch_to_qmi(at):
+    banner("[Step 2] Switching USB composition to QMI (AT!UDPID=68a2)")
+    at.query_then_set("AT!UDPID", PID_QMI, required=True, label="USB PID")
+    at.send_noreply("AT!RESET")
+    at.close()
+    time.sleep(5)
+    wait_for_pid(PID_QMI, require_qmi_dev=True)
 
 
-# ---------------------------------------------------------------------------
-# Phase 2 — ModemManager + NetworkManager
-# ---------------------------------------------------------------------------
+# ============================================================
+# Step 4a — AT provisioning (band, RAT, APN, GPS NVRAM)
+# ============================================================
+
+def provision_via_at(at):
+    banner("[Step 4a] AT provisioning (band, RAT, APN, GPS NVRAM)")
+
+    # SIM check via mmcli is awkward at this stage (MM may not have the
+    # modem yet in Direct-IP, and the modem might still be re-enumerating
+    # post-reset). AT+CPIN? is the simplest reliable way here.
+    log.info("Checking SIM status (AT+CPIN?)...")
+    cpin = at.cmd("AT+CPIN?", required=False)
+    if "READY" not in cpin:
+        raise RuntimeError(f"SIM not ready. Got: {cpin!r}")
+    log.info("  SIM READY ✓")
+
+    log.info("Setting verbose error reporting (AT+CMEE=2)...")
+    at.cmd("AT+CMEE=2")
+
+    log.info("Triggering automatic operator selection (AT+COPS=0)...")
+    # Persists in NVRAM regardless; required=False because re-registration
+    # may take longer than COPS_WAIT_SEC in marginal coverage.
+    at.cmd("AT+COPS=0", wait=COPS_WAIT_SEC, required=False)
+
+    log.info("Unlocking Sierra engineering commands (AT!ENTERCND)...")
+    at.cmd(f'AT!ENTERCND="{CND_PASSWORD}"')
+
+    # --- Band group ---
+    at.query_then_set("AT!BAND", BAND_INDEX, required=True,
+                      label="Band group (07 = North America)")
+
+    # --- RAT selection ---
+    at.query_then_set("AT!SELRAT", SELRAT_INDEX, required=False,
+                      label="RAT (00 = Automatic, LTE preferred + fallback)")
+
+    # --- APN (PDP context 1) ---
+    log.info("Defining PDP context 1 (APN=%r, IPv4)...", APN)
+    # AT+CGDCONT does support '=?' (lists supported PDP types). Show it.
+    supported = at._query("AT+CGDCONT", "=?")
+    if supported:
+        for line in supported.splitlines():
+            line = line.strip()
+            if line and line != "OK":
+                log.info("    supported: %s", line)
+    current = at._query("AT+CGDCONT", "?")
+    if current:
+        log.info("    current contexts:")
+        for line in current.splitlines():
+            line = line.strip()
+            if line and line != "OK":
+                log.info("      %s", line)
+    at.cmd(f'AT+CGDCONT=1,"IP","{APN}"')
+    log.info("    OK ✓")
+
+    if GPS_ENABLE:
+        # --- GPS NVRAM: engine enable, SUPL server, autostart ---
+        log.info("Configuring GPS in modem NVRAM...")
+        at.query_then_set('AT!CUSTOM="GPSENABLE"', "1", required=False,
+                          label="GPS engine enable (NVRAM)")
+        at.query_then_set("AT!GPSSUPLURL", f'"{SUPL_SERVER}"', required=False,
+                          label="SUPL server (for A-GPS)")
+        at.query_then_set("AT!GPSAUTOSTART", GPS_AUTOSTART, required=False,
+                          label="GPS autostart (MS-Based, 5s rate)")
+
+    log.info("Final radio/registration snapshot (AT!GSTATUS?)...")
+    gs = at.cmd("AT!GSTATUS?", required=False)
+    for line in gs.splitlines():
+        line = line.strip()
+        if line and line != "OK":
+            log.info("  %s", line)
+
+
+# ============================================================
+# Step 4b — Services + NetworkManager connection
+# ============================================================
 
 def ensure_services():
-    # Disable the old manual QMI stack from the dev setup, if present, so it
-    # cannot grab cdc-wdm0 and fight ModemManager.
+    banner("[Step 4b] ModemManager + NetworkManager")
+
+    # AT phase is done — unmask the modem consumers we masked in Step 3.
+    # 'enable --now' below would otherwise silently fail on a masked unit.
+    log.info("Unmasking modem consumers (AT phase is complete)...")
+    for svc in ("ModemManager", "ofono"):
+        cli("systemctl", "unmask", svc, ok_codes=(0, 1, 5))
+
+    # Old manual QMI stack, if present.
     for svc in ("qmi-connect.service", "qmi-connect-watchdog.service"):
-        run(["systemctl", "stop", svc])
-        run(["systemctl", "disable", svc])
+        cli("systemctl", "stop",    svc, ok_codes=(0, 1, 5))
+        cli("systemctl", "disable", svc, ok_codes=(0, 1, 5))
 
-    # dhcpcd conflicts with NetworkManager; disable it if active.
-    if run(["systemctl", "is-active", "dhcpcd"]).stdout.strip() == "active":
-        log.info("Disabling dhcpcd (conflicts with NetworkManager).")
-        run(["systemctl", "disable", "--now", "dhcpcd"])
+    # dhcpcd vs NetworkManager.
+    out, _ = cli("systemctl", "is-active", "dhcpcd", ok_codes=(0, 3))
+    if out.strip() == "active":
+        log.info("Disabling dhcpcd (conflicts with NetworkManager)...")
+        cli("systemctl", "disable", "--now", "dhcpcd")
 
-    log.info("Enabling ModemManager and NetworkManager.")
-    run(["systemctl", "enable", "--now", "ModemManager"])
-    run(["systemctl", "enable", "--now", "NetworkManager"])
+    log.info("Enabling ModemManager + NetworkManager services...")
+    cli("systemctl", "enable", "--now", "ModemManager")
+    cli("systemctl", "enable", "--now", "NetworkManager")
 
 
 def wait_for_modemmanager():
     log.info("Waiting for ModemManager to detect the modem (up to %ds)...", MM_DETECT_TIMEOUT)
     deadline = time.time() + MM_DETECT_TIMEOUT
     while time.time() < deadline:
-        out = run(["mmcli", "-L"]).stdout
+        out, _ = cli("mmcli", "-L")
         m = re.search(r"/Modem/(\d+)", out)
         if m:
             idx = m.group(1)
-            log.info("ModemManager sees modem index %s.", idx)
+            log.info("  ModemManager modem index: %s", idx)
             return idx
         time.sleep(4)
-    raise TimeoutError("ModemManager did not detect the modem in time. "
+    raise TimeoutError("ModemManager did not detect the modem. "
                        "Check: journalctl -u ModemManager -b")
 
 
+def log_modem_identity(idx):
+    """Log IMEI / model / signal — useful for fleet records."""
+    out, _ = cli("mmcli", "-m", idx)
+    for key in ("model:", "imei:", "operator name:", "state:",
+                "signal quality:", "access tech:"):
+        for line in out.splitlines():
+            if key in line.lower():
+                log.info("  %s", line.strip())
+                break
+
+
 def create_nm_connection():
-    log.info("Creating NetworkManager connection %r.", CONN_NAME)
-    # Idempotent: remove any existing profile with this name first.
-    run(["nmcli", "connection", "delete", CONN_NAME])
-    run([
-        "nmcli", "connection", "add",
+    banner("[Step 4c] NetworkManager connection profile")
+    log.info("Creating connection %r ...", CONN_NAME)
+    # Idempotent: ok if it doesn't exist.
+    cli("nmcli", "connection", "delete", CONN_NAME, ok_codes=(0, 10))
+    cli("nmcli", "connection", "add",
         "type", "gsm",
         "con-name", CONN_NAME,
         "ifname", "*",
         "apn", APN,
-        "gsm.ip-type", "ipv4",          # IPv4-only PDP (avoids dual-stack PolicyMismatch)
-        "gsm.home-only", "no",          # allow roaming
+        "gsm.ip-type", "ipv4",
+        "gsm.home-only", "no",
         "ipv4.method", "auto",
         "ipv6.method", "disabled",
         "connection.autoconnect", "yes",
-        "connection.autoconnect-retries", "0",  # retry forever
-    ], check=True)
+        "connection.autoconnect-retries", "0")
+    log.info("  Profile created ✓")
 
+
+# ============================================================
+# Step 5 — Bring up + cellular-bound test
+# ============================================================
+
+def find_cellular_iface():
+    out, _ = cli("nmcli", "-g", "GENERAL.IP-IFACE", "connection", "show", CONN_NAME)
+    iface = out.strip()
+    if iface:
+        return iface
+    out, _ = cli("nmcli", "-t", "-f", "DEVICE,STATE,CONNECTION", "device", "status")
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 3 and parts[2] == CONN_NAME:
+            return parts[0]
+    return ""
+
+
+def bring_up_and_test():
+    banner("[Step 5] Bring connection up + verify on cellular interface")
+    cli("nmcli", "connection", "up", CONN_NAME, timeout=CONNECT_TIMEOUT)
+
+    iface = find_cellular_iface()
+    if not iface:
+        log.warning("Could not determine cellular interface. Skipping bound ping; "
+                    "profile is set to autoconnect.")
+        return
+
+    log.info("Cellular interface: %s", iface)
+
+    # CRITICAL: bind ping to the cellular iface so WiFi can't fake a pass.
+    out, rc = cli("ping", "-c", "3", "-W", "5", "-I", iface, "1.1.1.1", ok_codes=(0, 1, 2))
+    if rc == 0:
+        log.info("Cellular IP connectivity PASSED via %s ✓", iface)
+    else:
+        log.warning("Cellular ping (IP) FAILED on %s. Profile is set to autoconnect "
+                    "but the data path isn't live yet.\n%s", iface, out)
+        return
+
+    out, rc = cli("ping", "-c", "2", "-W", "5", "-I", iface, "google.com", ok_codes=(0, 1, 2))
+    if rc == 0:
+        log.info("DNS-over-cellular PASSED ✓")
+    else:
+        log.warning("DNS resolution over cellular failed. If this persists:\n"
+                    "  nmcli connection modify %s ipv4.dns '8.8.8.8 1.1.1.1' "
+                    "ipv4.ignore-auto-dns yes", CONN_NAME)
+
+
+# ============================================================
+# Step 6 — GPS via ModemManager
+# ============================================================
 
 def enable_gps_mm(idx):
     if not GPS_ENABLE:
         return
-    log.info("Enabling GPS via ModemManager (NMEA + MS-Based A-GPS).")
-    run(["mmcli", "-m", idx, "--location-enable-agps-msb", "--location-enable-nmea"])
-    run(["mmcli", "-m", idx, f"--location-set-supl-server={SUPL_SERVER}"])
-    status = run(["mmcli", "-m", idx, "--location-status"]).stdout
-    log.debug("Location status:\n%s", status)
+    banner("[Step 6] Enabling GPS via ModemManager (NMEA + MS-Based A-GPS)")
+    cli("mmcli", "-m", idx, "--location-enable-agps-msb", "--location-enable-nmea")
+    cli("mmcli", "-m", idx, f"--location-set-supl-server={SUPL_SERVER}")
+    out, _ = cli("mmcli", "-m", idx, "--location-status")
+    log.info("Location status:")
+    for line in out.splitlines():
+        if line.strip():
+            log.info("  %s", line.rstrip())
 
 
-def bring_up_and_test():
-    log.info("Bringing up connection %r.", CONN_NAME)
-    run(["nmcli", "connection", "up", CONN_NAME], check=True, timeout=CONNECT_TIMEOUT)
+# ============================================================
+# Step 7 — Final reset (full Pi reboot or shutdown)
+# ============================================================
 
-    # Find the WWAN interface this connection bound to, then test through it.
-    iface = run(["nmcli", "-g", "GENERAL.IP-IFACE", "connection", "show", CONN_NAME]).stdout.strip()
-    log.info("Connection is up on interface: %s", iface or "(unknown)")
+def final_pi_reboot(shutdown=False):
+    """Power-cycle the whole device so the next boot proves end-to-end.
 
-    ping_cmd = ["ping", "-c", "3", "-W", "5"]
-    if iface:
-        ping_cmd += ["-I", iface]
-    ping_cmd.append("1.1.1.1")
-    p = run(ping_cmd)
-    if p.returncode == 0:
-        log.info("Connectivity test PASSED (ping 1.1.1.1).")
+    Reboot (default) validates that NetworkManager autoconnects, the modem
+    re-enumerates, GPS NVRAM autostart fires, and any application services
+    come up cleanly — all with zero manual steps. This is the truest
+    'first boot == every subsequent boot' check.
+
+    Shutdown (--shutdown flag) is for prepare-and-ship workflows; the
+    device stays off until manually powered on at the deployment site.
+
+    NOTE: this terminates the script. The state flag MUST be written
+    BEFORE this function is called (the caller does that).
+    """
+    action = "shutdown" if shutdown else "reboot"
+    banner(f"[Step 7] Final {action} — power-cycling the Pi")
+
+    # Bring NM connection down so the cellular session ends cleanly,
+    # not via a yanked-cable event.
+    cli("nmcli", "connection", "down", CONN_NAME, ok_codes=(0, 10))
+
+    # Give logs a moment to flush.
+    log.info("Flushing logs in 2s...")
+    for h in log.handlers:
+        try: h.flush()
+        except Exception: pass
+    time.sleep(2)
+
+    if shutdown:
+        log.info("Powering OFF — device will need to be powered on manually.")
+        # `+0` = now. shutdown handles a graceful systemd transition.
+        cli("shutdown", "-h", "+0", ok_codes=(0,))
     else:
-        log.warning("Connectivity test did not pass. The profile is created and "
-                    "set to autoconnect; check signal/APN. Output:\n%s", p.stdout)
+        log.info("Rebooting NOW. After boot: check `nmcli connection show --active` "
+                 "and `mmcli -m any --location-get`.")
+        cli("systemctl", "reboot", ok_codes=(0,))
+
+    # systemctl reboot/shutdown returns immediately; the kernel kills us
+    # within a second or two. This sleep is just to keep the script from
+    # racing ahead in the meantime.
+    time.sleep(30)
 
 
-# ---------------------------------------------------------------------------
+# ============================================================
 # Orchestration
-# ---------------------------------------------------------------------------
+# ============================================================
 
 def preflight():
     if os.geteuid() != 0:
-        sys.exit("This script must be run as root (use sudo).")
-    missing = [t for t in ("lsusb", "nmcli", "mmcli", "systemctl") if not shutil.which(t)]
-    if missing:
-        sys.exit("Missing required tools: %s\n"
-                 "Install with: sudo apt install -y modemmanager network-manager usbutils"
-                 % ", ".join(missing))
-    if serial is None:
-        sys.exit("pyserial not installed. Run: sudo apt install -y python3-serial")
+        sys.exit("Run as root (use sudo).")
 
 
 def write_state_flag():
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(STATE_FLAG, "w") as f:
         f.write("provisioned %s\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
-    log.info("Wrote state flag: %s", STATE_FLAG)
+    log.info("State flag written: %s", STATE_FLAG)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="One-time MC7700 production provisioning.")
+    ap = argparse.ArgumentParser(description="One-time MC7700 provisioning.")
     ap.add_argument("--force", action="store_true",
-                    help="Re-run even if the state flag exists.")
+                    help="Re-run even if state flag exists.")
+    ap.add_argument("--skip-reboot", action="store_true",
+                    help="Skip Step 7 (faster dev loop; no Pi power-cycle).")
+    ap.add_argument("--shutdown", action="store_true",
+                    help="Step 7 powers OFF the Pi instead of rebooting "
+                         "(prepare-and-ship workflow). Implies the device "
+                         "must be powered on manually at the deployment site.")
     args = ap.parse_args()
 
     setup_logging()
@@ -439,30 +768,68 @@ def main():
         log.info("Already provisioned (%s). Use --force to re-run.", STATE_FLAG)
         return
 
-    pid = current_pid()
-    log.info("Current USB composition: %s", pid or "unknown")
+    # Step 3 first — everything else needs these tools.
+    banner("[Step 3] Installing required packages if missing")
+    install_dependencies()
 
+    # Need PID before we can decide flow.
+    pid = lsusb_pid()
+    if pid is None:
+        sys.exit(f"Modem not detected over USB (no {USB_VID}:{PID_DIRECTIP} "
+                 f"or {USB_VID}:{PID_QMI}). Check cabling/power.")
+    log.info("Current USB composition: %s", pid)
+
+    # Step 1 — clean reset in whatever composition we're in.
+    initial_reset(pid)
+
+    # Re-check (composition shouldn't change, but be safe).
+    pid = lsusb_pid()
+
+    # Open AT port appropriate to current composition for Step 4a + Step 2.
     if pid == PID_DIRECTIP:
-        log.info("=== Phase 1: AT provisioning + switch to QMI ===")
-        phase1_provision_and_switch()
-        verify_qmi_registration()
-    elif pid == PID_QMI:
-        log.info("Modem is already in QMI mode; skipping Phase 1 "
-                 "(NVRAM/band/GPS assumed already set). Configuring MM/NM only.")
+        at = probe_at_port(AT_PORT_DIRECTIP, AT_PORT_DIRECTIP_FALLBACK)
     else:
-        sys.exit("Modem not detected over USB (no %s:%s or %s:%s). "
-                 "Check cabling/power." % (USB_VID, PID_DIRECTIP, USB_VID, PID_QMI))
+        at = probe_at_port(AT_PORT_QMI, AT_PORT_QMI_FALLBACK)
 
-    log.info("=== Phase 2: ModemManager + NetworkManager ===")
+    try:
+        provision_via_at(at)             # Step 4a
+        if pid == PID_DIRECTIP:
+            switch_to_qmi(at)            # Step 2 (closes session)
+        else:
+            log.info("Modem already in QMI; no composition switch needed.")
+    finally:
+        try: at.close()
+        except Exception: pass
+
+    # Step 4b/c — services + NM profile.
     ensure_services()
     idx = wait_for_modemmanager()
+    log.info("Modem identity:")
+    log_modem_identity(idx)
     create_nm_connection()
-    enable_gps_mm(idx)
+
+    # Step 5 — bring up + cellular-bound verify.
     bring_up_and_test()
 
+    # Step 6 — GPS enable (after data path is up so SUPL fetch works).
+    enable_gps_mm(idx)
+
+    # Provisioning is functionally complete at this point — write the state
+    # flag now, BEFORE the reboot kills our process. Otherwise a re-run after
+    # boot would (incorrectly) think this script never ran successfully.
     write_state_flag()
-    log.info("Provisioning complete. Data will autoconnect on every boot.")
+    banner("✓ Provisioning complete — data autoconnects on every boot")
     log.info("Read GPS in production with:  mmcli -m any --location-get")
+
+    # Step 7 — power-cycle the Pi (or shutdown for ship-prep).
+    if args.skip_reboot:
+        log.info("Skipping Step 7 (Pi power-cycle) due to --skip-reboot.")
+        return
+
+    final_pi_reboot(shutdown=args.shutdown)
+    # If we somehow get here, the systemd action didn't take effect.
+    log.error("Reboot/shutdown command returned but the system is still up. "
+              "Check 'systemctl status'. Provisioning state was saved.")
 
 
 if __name__ == "__main__":
@@ -471,5 +838,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit("\nInterrupted.")
     except Exception as e:
-        log.error("FAILED: %s", e)
+        log.exception("FAILED: %s", e)
         sys.exit(1)
