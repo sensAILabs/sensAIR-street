@@ -443,6 +443,76 @@ def probe_at_port(primary, fallback):
 
 
 # ============================================================
+# Post-reset settle helpers
+# ============================================================
+
+POST_RESET_SETTLE_SEC = 20    # minimum quiet time after any modem reset / first open
+SIM_READY_TIMEOUT_SEC = 60    # max time to wait for SIM to finish initializing
+
+
+def post_reset_settle(label="post-reset"):
+    """Block for POST_RESET_SETTLE_SEC. Use after any AT!RESET or initial
+    open to let the modem's USB stack, baseband, and SIM finish booting.
+
+    The 20 s number isn't arbitrary: on SWI9200X the SIM init can run
+    18-25 s after the USB ports re-appear, and AT+CPIN? returns
+    '+CME ERROR: SIM busy' for the entire window if you ask too early.
+    """
+    log.info("Settling %ds (%s)...", POST_RESET_SETTLE_SEC, label)
+    time.sleep(POST_RESET_SETTLE_SEC)
+
+
+def wait_for_sim_ready(at, timeout=SIM_READY_TIMEOUT_SEC, poll=2.0):
+    """Poll AT+CPIN? until the SIM reports READY (or a terminal error).
+
+    Distinguishes three states:
+      - 'READY'        -> done, return True
+      - 'SIM busy'     -> transient, keep polling
+      - 'SIM not inserted' / 'SIM failure' / 'SIM PIN' -> terminal, raise
+
+    The post_reset_settle() before this still matters: it keeps the
+    early polls from spamming the modem while the baseband is still
+    booting. The poll loop here handles the residual variance
+    (different SIMs/carriers take 20-45 s in our experience).
+    """
+    log.info("Waiting for SIM to become ready (up to %ds)...", timeout)
+    deadline = time.time() + timeout
+    last_seen = ""
+    while time.time() < deadline:
+        resp = at.cmd("AT+CPIN?", wait=3.0, required=False)
+        last_seen = resp.strip()
+
+        if "READY" in resp:
+            log.info("  SIM READY ✓")
+            return True
+
+        # Terminal failures — no amount of waiting helps.
+        terminal_markers = (
+            "SIM not inserted",
+            "SIM failure",
+            "SIM removed",
+            "SIM PIN",          # locked SIM — user action required
+            "SIM PUK",          # locked SIM, PIN retries exhausted
+            "PH-SIM PIN",       # phone-SIM lock
+        )
+        for marker in terminal_markers:
+            if marker in resp:
+                raise RuntimeError(
+                    f"SIM is in a state we cannot recover from: {marker!r}. "
+                    f"Full response: {resp!r}")
+
+        # Transient — usually 'SIM busy' or no response yet.
+        if "SIM busy" in resp:
+            log.debug("  SIM still busy, retrying in %.1fs...", poll)
+        else:
+            log.debug("  No READY yet (%r), retrying in %.1fs...", last_seen[:60], poll)
+        time.sleep(poll)
+
+    raise RuntimeError(
+        f"SIM did not become READY within {timeout}s. Last response: {last_seen!r}")
+
+
+# ============================================================
 # Step 1 — Initial reset
 # ============================================================
 
@@ -461,6 +531,9 @@ def initial_reset(current_composition_pid):
     time.sleep(5)
     wait_for_pid(current_composition_pid,
                  require_qmi_dev=(current_composition_pid == PID_QMI))
+    # SIM + baseband boot continues after USB re-enumeration. Without this
+    # settle, AT+CPIN? in Step 4a comes back as '+CME ERROR: SIM busy'.
+    post_reset_settle("after Step 1 reset")
 
 
 # ============================================================
@@ -474,6 +547,11 @@ def switch_to_qmi(at):
     at.close()
     time.sleep(5)
     wait_for_pid(PID_QMI, require_qmi_dev=True)
+    # The modem is back on USB, but the SIM/baseband boot is still in
+    # progress. We don't open an AT session right after this (the next
+    # AT phase happens in the "already QMI" path of main, gated by another
+    # initial_reset) — but if a caller does, they need the settle.
+    post_reset_settle("after Step 2 composition switch")
 
 
 # ============================================================
@@ -483,14 +561,12 @@ def switch_to_qmi(at):
 def provision_via_at(at):
     banner("[Step 4a] AT provisioning (band, RAT, APN, GPS NVRAM)")
 
-    # SIM check via mmcli is awkward at this stage (MM may not have the
-    # modem yet in Direct-IP, and the modem might still be re-enumerating
-    # post-reset). AT+CPIN? is the simplest reliable way here.
-    log.info("Checking SIM status (AT+CPIN?)...")
-    cpin = at.cmd("AT+CPIN?", required=False)
-    if "READY" not in cpin:
-        raise RuntimeError(f"SIM not ready. Got: {cpin!r}")
-    log.info("  SIM READY ✓")
+    # SIM may still be initializing after the reset that brought us here.
+    # initial_reset() settled 20s, but SIM init varies by carrier; this
+    # polling helper handles the residual jitter and distinguishes
+    # 'SIM busy' (transient — keep polling) from 'SIM not inserted' or
+    # 'SIM PIN' (terminal — bail with a clear message).
+    wait_for_sim_ready(at)
 
     log.info("Setting verbose error reporting (AT+CMEE=2)...")
     at.cmd("AT+CMEE=2")
