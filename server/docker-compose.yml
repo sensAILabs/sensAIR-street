@@ -1,0 +1,146 @@
+# ============================================================
+# IoT Telemetry Stack — development compose
+#   PostgreSQL 16 + TimescaleDB + PostGIS  |  EMQX 5  |  Grafana
+#
+# DEV NOTES:
+#   - External ports are PLAINTEXT for now (development phase). TLS is wired
+#     but commented; drop certs into ./certs/* and uncomment to enable.
+#   - Passwords are hardcoded for dev convenience. To externalize later,
+#     replace the literals with ${VAR} and add a .env file (see end of file).
+#   - Port-level access control is handled by OpenStack security groups,
+#     so there are no iptables rules here.
+# ============================================================
+
+services:
+
+  # ----------------------------------------------------------
+  # PostgreSQL 16 + TimescaleDB + PostGIS
+  # The timescaledb-ha image is the one that bundles BOTH TimescaleDB and
+  # PostGIS (the plain timescaledb image has no PostGIS).
+  # ----------------------------------------------------------
+  postgres:
+    image: timescale/timescaledb-ha:pg16
+    container_name: iot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: iot
+      POSTGRES_PASSWORD: devpassword_change_me
+      POSTGRES_DB: telemetry
+      # Where the data lives inside the container (matches the volume below).
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      # Exposed externally for dev convenience (DBeaver/pgAdmin/psql from your
+      # laptop). OpenStack security groups gate who can reach it.
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Init scripts run ONCE, only when the data directory is empty (first
+      # boot). They enable the extensions in the telemetry DB.
+      - ./init-db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iot -d telemetry"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - iot-net
+
+  # ----------------------------------------------------------
+  # EMQX 5 — MQTT broker + dashboard
+  # ----------------------------------------------------------
+  emqx:
+    image: emqx/emqx:5.8
+    container_name: iot-emqx
+    restart: unless-stopped
+    environment:
+      # Node name + cookie (single-node dev setup).
+      EMQX_NODE__NAME: emqx@127.0.0.1
+      EMQX_NODE__COOKIE: dev_emqx_cookie_change_me
+      # Default dashboard admin password (login: admin).
+      EMQX_DASHBOARD__DEFAULT_PASSWORD: devpassword_change_me
+    ports:
+      - "1883:1883"     # MQTT (plaintext) — dev
+      - "8883:8883"     # MQTT over TLS — wired; needs certs (see below)
+      - "8083:8083"     # MQTT over WebSocket (plaintext)
+      - "8084:8084"     # MQTT over WSS (TLS) — needs certs
+      - "18083:18083"   # Dashboard UI (http://<host>:18083, admin/<pw above>)
+    volumes:
+      - emqx-data:/opt/emqx/data
+      - emqx-log:/opt/emqx/log
+      # TLS-ready: certs mount is present but empty for now. Drop
+      # cert.pem / key.pem / cacert.pem into ./certs/emqx and configure the
+      # listener (dashboard → Listeners, or via EMQX_LISTENERS__SSL__* env).
+#      - ./certs/emqx:/opt/emqx/etc/certs/external:ro
+    healthcheck:
+      test: ["CMD", "/opt/emqx/bin/emqx", "ctl", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - iot-net
+
+  # ----------------------------------------------------------
+  # Grafana — dashboards & visualization
+  # ----------------------------------------------------------
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: iot-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: devpassword_change_me
+      # Plaintext HTTP for dev. To enable TLS later: set GF_SERVER_PROTOCOL=https
+      # and point the two cert vars below at files in ./certs/grafana.
+      GF_SERVER_PROTOCOL: http
+      # GF_SERVER_CERT_FILE: /etc/grafana/certs/grafana.crt
+      # GF_SERVER_CERT_KEY: /etc/grafana/certs/grafana.key
+      # The built-in PostgreSQL datasource supports TimescaleDB (toggle in the
+      # datasource UI); no plugins needed. Add extras here if you want, e.g.:
+      # GF_INSTALL_PLUGINS: grafana-clock-panel
+    ports:
+      - "3000:3000"     # Grafana UI (http://<host>:3000, admin/<pw above>)
+    volumes:
+      - grafana-data:/var/lib/grafana
+      # TLS-ready cert mount (empty for now).
+#      - ./certs/grafana:/etc/grafana/certs:ro
+      # Optional: drop datasource/dashboard provisioning YAML here later.
+      # - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - iot-net
+
+# ----------------------------------------------------------
+# Named volumes — survive `docker compose down`. (Use `down -v` to wipe.)
+# ----------------------------------------------------------
+volumes:
+  postgres-data:
+  emqx-data:
+  emqx-log:
+  grafana-data:
+
+# ----------------------------------------------------------
+# Single internal bridge network. Services reach each other by name:
+#   host=postgres port=5432   (from Grafana/EMQX inside the network)
+# ----------------------------------------------------------
+networks:
+  iot-net:
+    driver: bridge
+
+# ============================================================
+# To externalize credentials later, create a .env file beside this one:
+#   POSTGRES_PASSWORD=...
+#   EMQX_DASHBOARD_PASSWORD=...
+#   GRAFANA_ADMIN_PASSWORD=...
+# then replace the hardcoded literals above with ${POSTGRES_PASSWORD}, etc.
+# Compose auto-loads .env from the same directory.
+# ============================================================

@@ -1,0 +1,70 @@
+-- ============================================================
+-- Starter schema for device telemetry.
+--
+-- TIME HANDLING (important):
+--   The device emits Unix time in MILLISECONDS. The 'time' column is a real
+--   TIMESTAMPTZ, NOT a raw integer — so on ingest you must convert:
+--       to_timestamp(device_ms / 1000.0)
+--   TimescaleDB chunks (partitions) on this timestamp. We set the chunk
+--   width to 1 MONTH below (the default would be 7 days, unnecessarily fine
+--   for this data rate).
+--
+-- This is a STARTING POINT — edit columns to match your payload. Runs once.
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS readings (
+                                        time            TIMESTAMPTZ      NOT NULL,   -- store to_timestamp(ms/1000.0)
+                                        device_id       TEXT             NOT NULL,
+
+    -- Environmental
+                                        temperature_c   DOUBLE PRECISION,
+                                        humidity_pct    DOUBLE PRECISION,
+                                        pm1_0           INTEGER,
+                                        pm2_5           INTEGER,
+                                        pm10            INTEGER,
+                                        co2_ppm         INTEGER,
+
+    -- GPS (raw columns + a PostGIS point for spatial queries)
+                                        latitude        DOUBLE PRECISION,
+                                        longitude       DOUBLE PRECISION,
+                                        altitude_m      DOUBLE PRECISION,
+                                        satellites      INTEGER,
+--                                         geom            GEOMETRY(Point, 4326),   -- WGS84 lon/lat
+
+    -- System / housekeeping
+    cpu_temp_c      DOUBLE PRECISION,
+    rssi_dbm        INTEGER,
+
+    -- Anything else, kept as JSON for flexibility
+    extra           JSONB
+);
+
+-- Hypertable partitioned on the 'time' TIMESTAMPTZ, with MONTHLY chunks.
+SELECT create_hypertable(
+               'readings', 'time',
+               chunk_time_interval => INTERVAL '1 month',
+               if_not_exists => TRUE
+       );
+
+-- Helpful indexes.
+CREATE INDEX IF NOT EXISTS idx_readings_device_time
+    ON readings (device_id, time DESC);
+-- CREATE INDEX IF NOT EXISTS idx_readings_geom
+--     ON readings USING GIST (geom);
+
+-- Auto-populate geom from lat/lon on insert/update (so the app can just
+-- send latitude/longitude and get spatial indexing for free).
+-- CREATE OR REPLACE FUNCTION set_geom_from_latlon()
+-- RETURNS TRIGGER AS $$
+-- BEGIN
+--     IF NEW.latitude IS NOT NULL AND NEW.longitude IS NOT NULL THEN
+--         NEW.geom := ST_SetSRID(ST_MakePoint(NEW.longitude, NEW.latitude), 4326);
+-- END IF;
+-- RETURN NEW;
+-- END;
+-- $$ LANGUAGE plpgsql;
+--
+-- DROP TRIGGER IF EXISTS trg_set_geom ON readings;
+-- CREATE TRIGGER trg_set_geom
+--     BEFORE INSERT OR UPDATE ON readings
+--     FOR EACH ROW EXECUTE FUNCTION set_geom_from_latlon();
