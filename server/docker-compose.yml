@@ -48,13 +48,12 @@ services:
   # EMQX 5 — MQTT broker + dashboard
   # ----------------------------------------------------------
   emqx:
-    image: emqx/emqx:5.8
+    image: emqx/emqx-enterprise:6.2.1
     container_name: iot-emqx
     restart: unless-stopped
     environment:
       # Node name + cookie (single-node dev setup).
       EMQX_NODE__NAME: emqx@127.0.0.1
-      EMQX_NODE__COOKIE: dev_emqx_cookie_change_me
       # Default dashboard admin password (login: admin).
       EMQX_DASHBOARD__DEFAULT_PASSWORD: devpassword_change_me
     ports:
