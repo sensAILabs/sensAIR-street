@@ -18,28 +18,28 @@ services:
   # The timescaledb-ha image is the one that bundles BOTH TimescaleDB and
   # PostGIS (the plain timescaledb image has no PostGIS).
   # ----------------------------------------------------------
-postgres:
-  image: timescale/timescaledb-ha:pg16
-  container_name: iot-postgres
-  restart: unless-stopped
-  environment:
-    POSTGRES_USER: iot
-    POSTGRES_PASSWORD: devpassword_change_me
-    POSTGRES_DB: telemetry
-    PGDATA: /home/postgres/pgdata/data
-  ports:
-    - "5432:5432"
-  volumes:
-    - postgres-data:/home/postgres/pgdata/data    # correct path for -ha image
-    - ./init-db:/docker-entrypoint-initdb.d:ro
-  healthcheck:
-    test: ["CMD-SHELL", "pg_isready -U iot -d telemetry"]
-    interval: 10s
-    timeout: 5s
-    retries: 5
-    start_period: 30s
-  networks:
-    - iot-net
+  postgres:
+    image: timescale/timescaledb-ha:pg16
+    container_name: iot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: iot
+      POSTGRES_PASSWORD: devpassword_change_me
+      POSTGRES_DB: telemetry
+      PGDATA: /home/postgres/pgdata/data
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/home/postgres/pgdata/data    # correct path for -ha image
+      - ./init-db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U iot -d telemetry" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - iot-net
 
   # ----------------------------------------------------------
   # EMQX 5 — MQTT broker + dashboard
