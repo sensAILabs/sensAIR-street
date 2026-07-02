@@ -15,3 +15,11 @@ publicIPHTTPTimeoutSecond: 2
 
 googleFormID: "1FAIpQLSdnPOlELwEbAsA4swu79SbtyFupXMjLhpGqJYQhfbKxJ4-ZUQ"
 payloadEntry: "entry.365948800"
+
+
+deviceID: "rpi-001"
+emqxBrokerURL: "tcp://199.241.161.206:1883"
+emqxUsername: "deviceGeneral"
+emqxPassword: "deviceGeneralPassword"
+emqxConnectTimeoutSecond: 10
+emqxPublishTimeoutSecond: 10
