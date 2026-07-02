@@ -25,12 +25,14 @@ import (
 	"syscall"
 	"time"
 
+	mqtt "github.com/eclipse/paho.mqtt.golang"
+
 	"github.com/MichaelS11/go-dht"
 	serial "go.bug.st/serial"
 	"gopkg.in/yaml.v3"
 )
 
-/* ---------- Configs (added public IP timeout) ---------- */
+/* ---------- Configs (added EMQX/MQTT fields) ---------- */
 
 var CNF fileConfig
 
@@ -49,9 +51,20 @@ type fileConfig struct {
 	SheetTab                  string `yaml:"sheetTab"`
 	GoogleFormID              string `yaml:"googleFormID"`
 	PayloadEntry              string `yaml:"payloadEntry"`
+
+	// --- EMQX / MQTT ---
+	DeviceID      string `yaml:"deviceID"`      // topic becomes: device/<deviceID>
+	EMQXBrokerURL string `yaml:"emqxBrokerURL"` // e.g. "tcp://203.0.113.10:1883"
+	EMQXUsername  string `yaml:"emqxUsername"`  // optional; leave blank if EMQX has no auth
+	EMQXPassword  string `yaml:"emqxPassword"`  // optional
+
+	// Timeouts in seconds. 0 means "use the built-in default" (see constants
+	// below) so an unset config doesn't silently mean "wait forever".
+	EMQXConnectTimeoutSecond int `yaml:"emqxConnectTimeoutSecond"`
+	EMQXPublishTimeoutSecond int `yaml:"emqxPublishTimeoutSecond"`
 }
 
-/* ---------- main: now gathers SYS + NET too ---------- */
+/* ---------- main ---------- */
 
 func main() {
 
@@ -73,6 +86,14 @@ func main() {
 	// Ctrl-C / SIGTERM -> cancel context, stop ticker, clean exit
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Init the EMQX MQTT client once, up front. Connection happens with
+	// auto-reconnect in the background, so PublishToEMQX() below will just
+	// return an error on each call until the connection is established.
+	mqttClient, mqttInitErr := InitEMQXClient()
+	if mqttInitErr != nil {
+		log.Printf("EMQX client init error (will retry via auto-reconnect): %v", mqttInitErr)
+	}
 
 	pmReader, pmConnectErr := GetPMS5003Reader(ctx)
 	if pmConnectErr != nil {
@@ -141,6 +162,9 @@ func main() {
 		select {
 		case <-ctx.Done():
 			log.Println("shutting down...")
+			if mqttClient != nil {
+				mqttClient.Disconnect(250) // ms grace period
+			}
 			return
 		case <-ticker.C:
 			// Read sensors concurrently, then print one JSON line.
@@ -201,24 +225,135 @@ func main() {
 				continue
 			}
 			fmt.Println(string(recordJson))
-			// Append to Google Sheet (short timeout so we don't stall the 5s loop)
 
-			err = SubmitToGoogleFormJSONOnly(ctx, string(recordJson))
+			// --- Primary path: publish to EMQX ---
+			// On success: blink twice (existing "all good" signal).
+			// On failure: fall back to the Google Sheets path so data isn't
+			// lost, then blink once (existing "problem" signal).
+			err = PublishToEMQX(mqttClient, string(recordJson))
 
 			if err != nil {
-				blinkOnce(time.Duration(time.Second * 1))
-				log.Printf("form submit error: %v", err)
+				log.Printf("EMQX publish error: %v — falling back to Google Sheets", err)
+
+				sheetErr := SubmitToGoogleFormJSONOnly(ctx, string(recordJson))
+				if sheetErr != nil {
+					blinkOnce(time.Duration(time.Second * 1))
+					log.Printf("Fallback form submit ALSO failed: %v", sheetErr)
+				} else {
+					blinkOnce()
+					time.Sleep(300 * time.Millisecond)
+					blinkOnce()
+				}
 			} else {
-
-				// only blink if the POST worked
-
+				// EMQX publish succeeded — same "all good" blink as before.
 				blinkOnce()
 				time.Sleep(300 * time.Millisecond)
 				blinkOnce()
-
 			}
 		}
 	}
+}
+
+/* ------------------- EMQX / MQTT ------------------- */
+
+const (
+	emqxDefaultConnectTimeout = 10 * time.Second
+	emqxDefaultPublishTimeout = 10 * time.Second
+	emqxQoS                   = byte(1) // at-least-once: good default for telemetry
+)
+
+// InitEMQXClient creates and connects an MQTT client to the broker in
+// config.yaml. It returns immediately after the first connect attempt —
+// paho's AutoReconnect/ConnectRetry handle drops and future retries in the
+// background, so the caller doesn't need its own reconnect loop.
+//
+// If EMQXBrokerURL is empty, this returns (nil, error) and PublishToEMQX
+// will fail every call (triggering the Sheets fallback) until config.yaml
+// is fixed and the service restarted.
+func InitEMQXClient() (mqtt.Client, error) {
+	if CNF.EMQXBrokerURL == "" {
+		return nil, fmt.Errorf("emqxBrokerURL not set in config.yaml")
+	}
+
+	clientID := "device-" + CNF.DeviceID
+	if CNF.DeviceID == "" {
+		log.Println("WARNING: deviceID is empty in config.yaml; topic will be 'device/'")
+		clientID = "device-unknown"
+	}
+
+	opts := mqtt.NewClientOptions()
+	opts.AddBroker(CNF.EMQXBrokerURL)
+	opts.SetClientID(clientID)
+	if CNF.EMQXUsername != "" {
+		opts.SetUsername(CNF.EMQXUsername)
+	}
+	if CNF.EMQXPassword != "" {
+		opts.SetPassword(CNF.EMQXPassword)
+	}
+
+	connectTimeout := emqxDefaultConnectTimeout
+	if CNF.EMQXConnectTimeoutSecond > 0 {
+		connectTimeout = time.Duration(CNF.EMQXConnectTimeoutSecond) * time.Second
+	}
+	opts.SetConnectTimeout(connectTimeout)
+
+	// Keep it simple but resilient: auto-reconnect forever, modest backoff.
+	opts.SetAutoReconnect(true)
+	opts.SetMaxReconnectInterval(30 * time.Second)
+	opts.SetConnectRetry(true)
+	opts.SetConnectRetryInterval(5 * time.Second)
+
+	opts.SetOnConnectHandler(func(c mqtt.Client) {
+		log.Println("EMQX: connected")
+	})
+	opts.SetConnectionLostHandler(func(c mqtt.Client, err error) {
+		log.Printf("EMQX: connection lost: %v (auto-reconnect will retry)", err)
+	})
+
+	client := mqtt.NewClient(opts)
+
+	// Kick off the initial connect. With ConnectRetry=true this call still
+	// returns a token; we wait up to connectTimeout for the FIRST attempt
+	// only, then return — subsequent retries happen in the background and
+	// don't block startup.
+	token := client.Connect()
+	if !token.WaitTimeout(connectTimeout) {
+		return client, fmt.Errorf("EMQX initial connect timed out after %s (will keep retrying in background)", connectTimeout)
+	}
+	if err := token.Error(); err != nil {
+		return client, fmt.Errorf("EMQX initial connect error (will keep retrying in background): %w", err)
+	}
+
+	return client, nil
+}
+
+// PublishToEMQX sends jsonPayload to topic "device/<deviceID>" at QoS 1.
+// Simple by design: one publish, one wait-with-timeout, one error return.
+// The caller (main's ticker loop) decides what to do on failure — currently
+// that's falling back to SubmitToGoogleFormJSONOnly.
+func PublishToEMQX(client mqtt.Client, jsonPayload string) error {
+	if client == nil {
+		return fmt.Errorf("EMQX client not initialized")
+	}
+	if !client.IsConnected() {
+		return fmt.Errorf("EMQX not connected")
+	}
+
+	topic := "device/" + CNF.DeviceID
+
+	publishTimeout := emqxDefaultPublishTimeout
+	if CNF.EMQXPublishTimeoutSecond > 0 {
+		publishTimeout = time.Duration(CNF.EMQXPublishTimeoutSecond) * time.Second
+	}
+
+	token := client.Publish(topic, emqxQoS, false /* retained */, jsonPayload)
+	if !token.WaitTimeout(publishTimeout) {
+		return fmt.Errorf("EMQX publish to %q timed out after %s", topic, publishTimeout)
+	}
+	if err := token.Error(); err != nil {
+		return fmt.Errorf("EMQX publish to %q failed: %w", topic, err)
+	}
+	return nil
 }
 
 /* ------------------- DHT ------------------- */
@@ -289,12 +424,6 @@ func GetTemperatureHumidityReader(ctx context.Context) (res func() (HumidityTemp
 }
 
 /* ------------------- PMS7003 ------------------- */
-
-//type PMS7003Reading struct {
-//	PM1_0 int // PM1.0 (ambient)
-//	PM2_5 int // PM2.5 (ambient)
-//	PM10  int // PM10  (ambient)
-//}
 
 type PMSATMData struct {
 	PM1_0_ATM  uint16
@@ -907,12 +1036,6 @@ type DHTReading struct {
 	TempC       float32 `json:"temp_c"`
 }
 
-//type PMReading struct {
-//	PM1_0ugm3 int `json:"pm1.0_ugm3"`
-//	PM2_5ugm3 int `json:"pm2.5_ugm3"`
-//	PM10ugm3  int `json:"pm10_ugm3"`
-//}
-
 type NetInfo struct {
 	LocalIP  string `json:"local_ip"`
 	PublicIP string `json:"public_ip"`
@@ -961,7 +1084,6 @@ func SubmitToGoogleFormJSONOnly(ctx context.Context, jsonStr string) error {
 	formURL := "https://docs.google.com/forms/d/e/" + CNF.GoogleFormID + "/formResponse"
 
 	vals := url.Values{}
-	//https://docs.google.com/forms/d/e//viewform?usp=sharing&ouid=103953093915104912468
 	vals.Set(CNF.PayloadEntry, jsonStr)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, formURL, strings.NewReader(vals.Encode()))
@@ -996,7 +1118,7 @@ func SubmitToGoogleFormJSONOnly(ctx context.Context, jsonStr string) error {
 	return nil
 }
 
-// --- GPIO LED helpers (NEW) ---
+// --- GPIO LED helpers ---
 
 var ledLine *gpiocdev.Line
 
