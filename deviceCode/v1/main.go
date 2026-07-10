@@ -7,10 +7,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 
 	"github.com/adrianmo/go-nmea"
 	"github.com/warthog618/go-gpiocdev"
+	"periph.io/x/conn/v3/i2c"
+	"periph.io/x/conn/v3/i2c/i2creg"
+	"periph.io/x/host/v3"
 
 	"io"
 	"log"
@@ -62,6 +66,13 @@ type fileConfig struct {
 	// below) so an unset config doesn't silently mean "wait forever".
 	EMQXConnectTimeoutSecond int `yaml:"emqxConnectTimeoutSecond"`
 	EMQXPublishTimeoutSecond int `yaml:"emqxPublishTimeoutSecond"`
+
+	// --- SCD30 (CO2 + temp + humidity, I2C) ---
+	Scd30Enabled             bool    `yaml:"scd30Enabled"`
+	Scd30I2CBus              string  `yaml:"scd30I2CBus"`
+	Scd30MeasureIntervalSec  int     `yaml:"scd30MeasureIntervalSec"`
+	Scd30AmbientPressureMbar uint16  `yaml:"scd30AmbientPressureMbar"`
+	Scd30TemperatureOffsetC  float64 `yaml:"scd30TemperatureOffsetC"`
 }
 
 /* ---------- main ---------- */
@@ -115,23 +126,23 @@ func main() {
 
 	sysReader := GetSystemSnapshotReader()
 
-	getTemperatureHumidityReader, dhtConnectErr := GetTemperatureHumidityReader(ctx)
-	if dhtConnectErr != nil {
-		getTemperatureHumidityReader = func() (HumidityTemperature, error) {
-			return HumidityTemperature{}, dhtConnectErr
-		}
-		go func() {
-			fmt.Println("Retry GetTemperatureHumidityReader in a parallel thread ...")
-			for {
-				getTemperatureHumidityReader2, dhtConnectErr2 := GetTemperatureHumidityReader(ctx)
-				if dhtConnectErr2 == nil {
-					getTemperatureHumidityReader = getTemperatureHumidityReader2
-					return
-				}
-				time.Sleep(1 * time.Second)
-			}
-		}()
-	}
+	//getTemperatureHumidityReader, dhtConnectErr := GetTemperatureHumidityReader(ctx)
+	//if dhtConnectErr != nil {
+	//	getTemperatureHumidityReader = func() (HumidityTemperature, error) {
+	//		return HumidityTemperature{}, dhtConnectErr
+	//	}
+	//	go func() {
+	//		fmt.Println("Retry GetTemperatureHumidityReader in a parallel thread ...")
+	//		for {
+	//			getTemperatureHumidityReader2, dhtConnectErr2 := GetTemperatureHumidityReader(ctx)
+	//			if dhtConnectErr2 == nil {
+	//				getTemperatureHumidityReader = getTemperatureHumidityReader2
+	//				return
+	//			}
+	//			time.Sleep(1 * time.Second)
+	//		}
+	//	}()
+	//}
 
 	getGPSReader, gpsConnectErr := GetGPSReaderActive(ctx)
 	if gpsConnectErr != nil {
@@ -149,6 +160,29 @@ func main() {
 				time.Sleep(1 * time.Second)
 			}
 		}()
+	}
+
+	var scdReader func() (SCDData, error)
+	if CNF.Scd30Enabled {
+		var scdErr error
+		scdReader, scdErr = GetSCD30Reader(ctx)
+		if scdErr != nil {
+			log.Printf("GetSCD30Reader init error: %v", scdErr)
+			scdReader = func() (SCDData, error) {
+				return SCDData{}, scdErr
+			}
+			go func() {
+				fmt.Println("Retry GetSCD30Reader in a parallel thread ...")
+				for {
+					r2, e2 := GetSCD30Reader(ctx)
+					if e2 == nil {
+						scdReader = r2
+						return
+					}
+					time.Sleep(2 * time.Second)
+				}
+			}()
+		}
 	}
 
 	period := 5 * time.Second
@@ -182,12 +216,12 @@ func main() {
 				rec.Errors = append(rec.Errors, fmt.Sprintf("%s:%s", module, err.Error()))
 			}
 
-			dhtVal, dhtErr := getTemperatureHumidityReader()
-			if dhtErr != nil {
-				addErr("DHT", dhtErr)
-			} else {
-				rec.DHT = &dhtVal
-			}
+			//dhtVal, dhtErr := getTemperatureHumidityReader()
+			//if dhtErr != nil {
+			//	addErr("DHT", dhtErr)
+			//} else {
+			//	rec.DHT = &dhtVal
+			//}
 
 			pmVal, pmErr := pmReader()
 			if pmErr != nil {
@@ -208,6 +242,15 @@ func main() {
 				addErr("GPS", gpsErr)
 			} else {
 				rec.GPS = &gpsVal
+			}
+
+			if CNF.Scd30Enabled && scdReader != nil {
+				scdVal, scdErr := scdReader()
+				if scdErr != nil {
+					addErr("SCD30", scdErr)
+				} else {
+					rec.SCD = &scdVal
+				}
 			}
 
 			sysVal, sysErr := sysReader(ctx)
@@ -1022,13 +1065,14 @@ func parseMeasureVolts(s string) (float64, error) {
 /* ------------------- JSON Log Types ------------------- */
 
 type LogLine struct {
-	TimeUnix int64                `json:"time_unix"`
-	TS       string               `json:"ts"`
-	DHT      *HumidityTemperature `json:"dht,omitempty"`
-	PM       *PMSATMData          `json:"pm,omitempty"`
-	GPS      *GPSFix              `json:"gps,omitempty"`
-	Sys      *SystemSnapshot      `json:"sys,omitempty"`
-	Errors   []string             `json:"errors,omitempty"`
+	TimeUnix int64  `json:"time_unix"`
+	TS       string `json:"ts"`
+	//DHT      *HumidityTemperature `json:"dht,omitempty"`
+	PM     *PMSATMData     `json:"pm,omitempty"`
+	GPS    *GPSFix         `json:"gps,omitempty"`
+	Sys    *SystemSnapshot `json:"sys,omitempty"`
+	Errors []string        `json:"errors,omitempty"`
+	SCD    *SCDData        `json:"scd,omitempty"`
 }
 
 type DHTReading struct {
@@ -1075,6 +1119,231 @@ type PowerInfo struct {
 	VoltSDRAMC float64 `json:"vsdram_c_v,omitempty"`
 	VoltSDRAMI float64 `json:"vsdram_i_v,omitempty"`
 	VoltSDRAMP float64 `json:"vsdram_p_v,omitempty"`
+}
+
+/* ------------------- SCD30 (CO2 + Temp + Humidity, I²C) ------------------- */
+
+type SCDData struct {
+	CO2ppm   float32
+	TempC    float32
+	Humidity float32
+}
+
+// SCD30 constants — from the Sensirion datasheet.
+const (
+	scd30Addr                      = 0x61
+	scd30CmdStartContinuous        = 0x0010
+	scd30CmdStopContinuous         = 0x0104
+	scd30CmdSetMeasurementInterval = 0x4600
+	scd30CmdGetDataReady           = 0x0202
+	scd30CmdReadMeasurement        = 0x0300
+	scd30CmdSetTemperatureOffset   = 0x5403
+	scd30CmdReadFirmwareVersion    = 0xD100
+)
+
+// crc8 per the SCD30 datasheet (polynomial 0x31, init 0xFF).
+// Every 2 data bytes returned by the sensor are followed by a CRC byte
+// covering those 2 bytes.
+func scd30CRC8(data []byte) byte {
+	crc := byte(0xFF)
+	for _, b := range data {
+		crc ^= b
+		for i := 0; i < 8; i++ {
+			if crc&0x80 != 0 {
+				crc = (crc << 1) ^ 0x31
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return crc
+}
+
+// Write a 2-byte command (no argument).
+func scd30WriteCmd(dev *i2c.Dev, cmd uint16) error {
+	buf := []byte{byte(cmd >> 8), byte(cmd & 0xFF)}
+	return dev.Tx(buf, nil)
+}
+
+// Write a 2-byte command followed by a 2-byte argument + its CRC.
+func scd30WriteCmdArg(dev *i2c.Dev, cmd, arg uint16) error {
+	argHi := byte(arg >> 8)
+	argLo := byte(arg & 0xFF)
+	crc := scd30CRC8([]byte{argHi, argLo})
+	buf := []byte{
+		byte(cmd >> 8), byte(cmd & 0xFF),
+		argHi, argLo, crc,
+	}
+	return dev.Tx(buf, nil)
+}
+
+// Send a command, wait, then read N bytes (must be a multiple of 3 —
+// each 2 data bytes is followed by a CRC byte).
+func scd30ReadResponse(dev *i2c.Dev, cmd uint16, n int, waitMs int) ([]byte, error) {
+	if err := scd30WriteCmd(dev, cmd); err != nil {
+		return nil, err
+	}
+	if waitMs > 0 {
+		time.Sleep(time.Duration(waitMs) * time.Millisecond)
+	}
+	buf := make([]byte, n)
+	if err := dev.Tx(nil, buf); err != nil {
+		return nil, err
+	}
+	// Verify CRCs and strip them.
+	if n%3 != 0 {
+		return nil, fmt.Errorf("SCD30 read length %d not a multiple of 3", n)
+	}
+	out := make([]byte, 0, (n/3)*2)
+	for i := 0; i < n; i += 3 {
+		got := scd30CRC8(buf[i : i+2])
+		if got != buf[i+2] {
+			return nil, fmt.Errorf("SCD30 CRC mismatch at offset %d: got %02x want %02x",
+				i, got, buf[i+2])
+		}
+		out = append(out, buf[i], buf[i+1])
+	}
+	return out, nil
+}
+
+// Convert 4 big-endian bytes into an IEEE-754 float32.
+func scd30BytesToFloat(b []byte) float32 {
+	bits := binary.BigEndian.Uint32(b)
+	return math.Float32frombits(bits)
+}
+
+func GetSCD30Reader(ctx context.Context) (func() (SCDData, error), error) {
+	log.Println("Init GetSCD30Reader...")
+	tStart := time.Now()
+	defer func() {
+		log.Printf("Time to init SCD30: %v", time.Since(tStart))
+	}()
+
+	if !CNF.Scd30Enabled {
+		return nil, fmt.Errorf("SCD30 disabled in config")
+	}
+
+	// Initialize periph host (safe to call multiple times).
+	if _, err := host.Init(); err != nil {
+		return nil, fmt.Errorf("periph host init: %w", err)
+	}
+
+	busName := CNF.Scd30I2CBus
+	if busName == "" {
+		busName = "/dev/i2c-1"
+	}
+	bus, err := i2creg.Open(busName)
+	if err != nil {
+		return nil, fmt.Errorf("open i2c bus %s: %w", busName, err)
+	}
+	context.AfterFunc(ctx, func() { _ = bus.Close() })
+
+	dev := &i2c.Dev{Bus: bus, Addr: scd30Addr}
+
+	// Firmware version — read-back sanity that we can talk to the sensor.
+	if fw, err := scd30ReadResponse(dev, scd30CmdReadFirmwareVersion, 3, 3); err == nil {
+		log.Printf("SCD30 firmware: major=%d minor=%d", fw[0], fw[1])
+	} else {
+		return nil, fmt.Errorf("SCD30 firmware read failed (wrong wiring or address?): %w", err)
+	}
+
+	// Optional temperature offset — sensor self-heats and reads high; user
+	// can compensate via config. Value is in units of 0.01 °C.
+	if CNF.Scd30TemperatureOffsetC > 0 {
+		offset := uint16(CNF.Scd30TemperatureOffsetC * 100.0)
+		if err := scd30WriteCmdArg(dev, scd30CmdSetTemperatureOffset, offset); err != nil {
+			log.Printf("SCD30 set temp offset failed (non-fatal): %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Set measurement interval (2..1800 s). Clamp to safe range.
+	interval := CNF.Scd30MeasureIntervalSec
+	if interval < 2 {
+		interval = 5
+	}
+	if interval > 1800 {
+		interval = 1800
+	}
+	if err := scd30WriteCmdArg(dev, scd30CmdSetMeasurementInterval, uint16(interval)); err != nil {
+		return nil, fmt.Errorf("SCD30 set interval: %w", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	// Start continuous measurement. Argument = ambient pressure in mbar
+	// (700..1400), or 0 to disable pressure compensation.
+	if err := scd30WriteCmdArg(dev, scd30CmdStartContinuous, CNF.Scd30AmbientPressureMbar); err != nil {
+		return nil, fmt.Errorf("SCD30 start continuous: %w", err)
+	}
+
+	var (
+		mu        sync.RWMutex
+		latest    SCDData
+		lastError error = fmt.Errorf("SCD30: no measurement yet")
+	)
+
+	setErr := func(e error) { mu.Lock(); lastError = e; mu.Unlock() }
+
+	go func() {
+		defer log.Println("SCD30 reader stopped")
+
+		// Poll the data-ready flag; when it flips to 1, read the measurement.
+		// We poll at ~1 s (sensor internal cycle is 2..N s from config).
+		pollEvery := 1 * time.Second
+
+		for {
+			select {
+			case <-ctx.Done():
+				setErr(ctx.Err())
+				// best-effort stop the sensor on shutdown so it isn't left
+				// burning power in continuous mode until next boot.
+				_ = scd30WriteCmd(dev, scd30CmdStopContinuous)
+				return
+			default:
+			}
+
+			resp, err := scd30ReadResponse(dev, scd30CmdGetDataReady, 3, 3)
+			if err != nil {
+				setErr(fmt.Errorf("SCD30 data-ready: %w", err))
+				time.Sleep(pollEvery)
+				continue
+			}
+			ready := binary.BigEndian.Uint16(resp) == 1
+			if !ready {
+				time.Sleep(pollEvery)
+				continue
+			}
+
+			// Fresh measurement waiting — 18 bytes: 6 words (3 data + 3 CRC each)
+			//   [0..3]  CO2 ppm (float32)
+			//   [4..7]  Temperature C (float32)
+			//   [8..11] Humidity %RH (float32)
+			m, err := scd30ReadResponse(dev, scd30CmdReadMeasurement, 18, 4)
+			if err != nil {
+				setErr(fmt.Errorf("SCD30 read measurement: %w", err))
+				time.Sleep(pollEvery)
+				continue
+			}
+
+			co2 := scd30BytesToFloat(m[0:4])
+			tC := scd30BytesToFloat(m[4:8])
+			rH := scd30BytesToFloat(m[8:12])
+
+			mu.Lock()
+			latest = SCDData{CO2ppm: co2, TempC: tC, Humidity: rH}
+			lastError = nil
+			mu.Unlock()
+
+			time.Sleep(pollEvery)
+		}
+	}()
+
+	reader := func() (SCDData, error) {
+		mu.RLock()
+		defer mu.RUnlock()
+		return latest, lastError
+	}
+	return reader, nil
 }
 
 func SubmitToGoogleFormJSONOnly(ctx context.Context, jsonStr string) error {
