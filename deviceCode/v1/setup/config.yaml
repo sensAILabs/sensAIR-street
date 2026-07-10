@@ -23,6 +23,10 @@ scd30MeasureIntervalSec: 5          # sensor internal measurement interval
 scd30AmbientPressureMbar: 0         # 0 = disabled; set to local pressure for better CO2 accuracy
 scd30TemperatureOffsetC: 0.0        # calibrate later if temp reads high vs DHT22
 
+sgp41Enabled: true
+sgp41I2CBus: "/dev/i2c-1"
+sgp41ConditioningSecond: 10
+
 deviceID: "rpi-001"
 emqxBrokerURL: "tcp://199.241.161.206:1883"
 emqxUsername: "deviceGeneral"

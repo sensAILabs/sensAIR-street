@@ -1,0 +1,23 @@
+-- ============================================================
+-- Runs ONCE on first boot (empty data dir), against the 'telemetry' DB.
+--
+-- NOTE on TimescaleDB: the timescaledb-ha image already adds timescaledb to
+-- shared_preload_libraries and (on current versions) auto-creates the
+-- extension in POSTGRES_DB. We keep an IF NOT EXISTS line purely as a
+-- harmless guard across image versions. PostGIS, however, is NOT auto-enabled
+-- by the image, so that line is genuinely required.
+-- ============================================================
+
+-- Defensive no-op on this image (usually already created); cheap insurance.
+CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;
+
+-- REQUIRED: PostGIS is shipped in the image but not enabled until you ask.
+CREATE EXTENSION IF NOT EXISTS postgis CASCADE;
+
+-- Sanity log to the init output.
+DO $$
+BEGIN
+  RAISE NOTICE 'Extensions enabled: timescaledb=%, postgis=%',
+    (SELECT extversion FROM pg_extension WHERE extname='timescaledb'),
+    (SELECT extversion FROM pg_extension WHERE extname='postgis');
+END $$;

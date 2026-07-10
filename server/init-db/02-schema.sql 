@@ -1,0 +1,109 @@
+-- ============================================================
+-- Device telemetry schema — columns match the Go LogLine JSON exactly.
+--
+-- TIME HANDLING:
+--   The device sends 'time_unix' as Unix SECONDS (time.Now().Unix()).
+--   We use to_timestamp(time_unix) on ingest — no division needed.
+--   The 'ts' RFC3339 string field is also stored for easy human reading,
+--   but 'time' (TIMESTAMPTZ) is the canonical column TimescaleDB indexes.
+--
+-- NESTED STRUCTS:
+--   dht.*   — flattened into individual columns (small, always useful)
+--   pm.*    — flattened into individual columns
+--   gps.*   — flattened into individual columns
+--   sys.*   — flattened into individual columns (except Power, see below)
+--   sys.Power.* — stored as JSONB: 8 bools + 4 optional floats; no value
+--                 in adding 12 narrow columns for Pi power diagnostics
+--   errors  — stored as JSONB (string array, variable length)
+--
+-- GEOM column is intentionally omitted for now (add later with PostGIS).
+-- Runs ONCE on first boot (empty data dir).
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS readings (
+
+    -- ── Time ──────────────────────────────────────────────────────────────
+    time            TIMESTAMPTZ     NOT NULL,   -- to_timestamp(time_unix) on ingest
+    ts              TEXT,                        -- RFC3339 string as sent by device
+    time_unix       BIGINT,                      -- raw seconds, kept for reference
+
+    -- ── Identity ──────────────────────────────────────────────────────────
+    device_id       TEXT            NOT NULL,
+
+    -- ── DHT (temperature + humidity sensor) ───────────────────────────────
+    -- json: dht.Humidity, dht.Temperature
+    -- null when the sensor had an error on this reading
+    dht_humidity    REAL,                        -- % relative humidity  (float32)
+    dht_temperature REAL,                        -- degrees Celsius       (float32)
+
+    -- ── PMS7003 / PMS5003 (particulate matter) ────────────────────────────
+    -- json: pm.PM1_0_ATM, pm.PM2_5_ATM, pm.PM10_0_ATM
+    -- ATM = atmospheric concentrations in µg/m³; null when sensor errored
+    pm1_0           SMALLINT,                    -- PM1.0  µg/m³  (uint16)
+    pm2_5           SMALLINT,                    -- PM2.5  µg/m³  (uint16)
+    pm10            SMALLINT,                    -- PM10   µg/m³  (uint16)
+
+    -- ── GPS fix ───────────────────────────────────────────────────────────
+    -- json: gps.Latitude, gps.Longitude, gps.AltitudeM, gps.Satellites,
+    --       gps.FixQuality, gps.HasFix,
+    --       gps.SpeedKnots, gps.SpeedKPH, gps.TrackDeg
+    -- null when GPS has no fix or errored
+    latitude        DOUBLE PRECISION,
+    longitude       DOUBLE PRECISION,
+    altitude_m      DOUBLE PRECISION,
+    satellites      SMALLINT,
+    fix_quality     TEXT,                        -- "0"=none "1"=GPS "2"=DGPS etc.
+    has_fix         BOOLEAN,
+    speed_knots     DOUBLE PRECISION,
+    speed_kph       DOUBLE PRECISION,
+    track_deg       DOUBLE PRECISION,
+
+    -- ── System snapshot ───────────────────────────────────────────────────
+    -- json: sys.LocalIP, sys.PublicIP
+    local_ip        TEXT,
+    public_ip       TEXT,
+    -- json: sys.CPUPct, sys.CPUTempC
+    cpu_pct         DOUBLE PRECISION,
+    cpu_temp_c      DOUBLE PRECISION,
+    -- json: sys.Load1, sys.Load5, sys.Load15
+    load1           DOUBLE PRECISION,
+    load5           DOUBLE PRECISION,
+    load15          DOUBLE PRECISION,
+    -- json: sys.MemTotalMB, sys.MemAvailMB, sys.MemUsedMB
+    mem_total_mb    INTEGER,
+    mem_avail_mb    INTEGER,
+    mem_used_mb     INTEGER,
+    -- json: sys.UptimeSec
+    uptime_sec      BIGINT,                      -- uint64 in Go, fits BIGINT
+
+    -- ── Power info (JSONB) ────────────────────────────────────────────────
+    -- json: sys.Power.* — 8 bools + up to 4 voltage floats
+    -- stored as-is; query with:  power->>'undervolt_now' = 'true'
+    power           JSONB,
+
+    -- ── Errors (JSONB) ───────────────────────────────────────────────────
+    -- json: errors — []string, e.g. ["DHT:read error", "GPS:no fix"]
+    -- null / empty array when everything was healthy
+    errors          JSONB,
+    co2ppm          DOUBLE PRECISION,
+    voc_raw integer,
+    nox_raw integer
+
+);
+
+-- ── Hypertable (monthly chunks) ───────────────────────────────────────────
+SELECT create_hypertable(
+    'readings', 'time',
+    chunk_time_interval => INTERVAL '1 month',
+    if_not_exists       => TRUE
+);
+
+-- ── Indexes ───────────────────────────────────────────────────────────────
+
+-- Primary query pattern: "all readings for device X, newest first"
+CREATE INDEX IF NOT EXISTS idx_readings_device_time
+    ON readings (device_id, time DESC);
+
+-- Spatial index placeholder (uncomment when geom column is added):
+-- CREATE INDEX IF NOT EXISTS idx_readings_geom
+--     ON readings USING GIST (geom);
