@@ -73,6 +73,11 @@ type fileConfig struct {
 	Scd30MeasureIntervalSec  int     `yaml:"scd30MeasureIntervalSec"`
 	Scd30AmbientPressureMbar uint16  `yaml:"scd30AmbientPressureMbar"`
 	Scd30TemperatureOffsetC  float64 `yaml:"scd30TemperatureOffsetC"`
+
+	// --- SGP41 (VOC + NOx, I2C) ---
+	Sgp41Enabled            bool   `yaml:"sgp41Enabled"`
+	Sgp41I2CBus             string `yaml:"sgp41I2CBus"`
+	Sgp41ConditioningSecond int    `yaml:"sgp41ConditioningSecond"`
 }
 
 /* ---------- main ---------- */
@@ -185,6 +190,24 @@ func main() {
 		}
 	}
 
+	var sgp41Reader func() (SGP41Data, error)
+
+	if CNF.Sgp41Enabled {
+
+		var err error
+
+		sgp41Reader, err = GetSGP41Reader(ctx)
+
+		if err != nil {
+
+			log.Printf("SGP41 init error: %v", err)
+
+			sgp41Reader = func() (SGP41Data, error) {
+				return SGP41Data{}, err
+			}
+		}
+	}
+
 	period := 5 * time.Second
 	if CNF.SendRateSecond > 0 {
 		period = time.Duration(CNF.SendRateSecond) * time.Second
@@ -250,9 +273,21 @@ func main() {
 					addErr("SCD30", scdErr)
 				} else {
 					rec.SCD = &scdVal
+					temp = float64(scdVal.TempC)
+					hum = float64(scdVal.Humidity)
 				}
 			}
 
+			if CNF.Sgp41Enabled && sgp41Reader != nil {
+
+				sgpVal, sgpValErr := sgp41Reader()
+
+				if sgpValErr != nil {
+					addErr("SGP41", sgpValErr)
+				} else {
+					rec.SGP41 = &sgpVal
+				}
+			}
 			sysVal, sysErr := sysReader(ctx)
 			if sysErr != nil {
 				addErr("System", sysErr)
@@ -1073,11 +1108,17 @@ type LogLine struct {
 	Sys    *SystemSnapshot `json:"sys,omitempty"`
 	Errors []string        `json:"errors,omitempty"`
 	SCD    *SCDData        `json:"scd,omitempty"`
+	SGP41  *SGP41Data      `json:"sgp41,omitempty"`
 }
 
 type DHTReading struct {
 	HumidityPct float32 `json:"humidity_pct"`
 	TempC       float32 `json:"temp_c"`
+}
+
+type SGP41Data struct {
+	SRAWVOC uint16 `json:"sraw_voc"`
+	SRAWNOx uint16 `json:"sraw_nox"`
 }
 
 type NetInfo struct {
@@ -1344,6 +1385,232 @@ func GetSCD30Reader(ctx context.Context) (func() (SCDData, error), error) {
 		return latest, lastError
 	}
 	return reader, nil
+}
+
+/* ------------------- SGP41 (VOC + NOx, I2C) ------------------- */
+
+const (
+	sgp41Addr            = 0x59
+	sgp41CmdSerial       = 0x3682
+	sgp41CmdConditioning = 0x2612
+	sgp41CmdMeasureRaw   = 0x2619
+)
+
+func sgp41CRC8(data []byte) byte {
+	crc := byte(0xFF)
+
+	for _, b := range data {
+		crc ^= b
+
+		for i := 0; i < 8; i++ {
+			if crc&0x80 != 0 {
+				crc = (crc << 1) ^ 0x31
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+
+	return crc
+}
+
+func sgp41WriteCommand(dev *i2c.Dev, cmd uint16, args []byte) error {
+
+	buf := []byte{
+		byte(cmd >> 8),
+		byte(cmd & 0xff),
+	}
+
+	buf = append(buf, args...)
+
+	return dev.Tx(buf, nil)
+}
+
+func sgp41ReadWords(dev *i2c.Dev, count int) ([]uint16, error) {
+
+	raw := make([]byte, count*3)
+
+	if err := dev.Tx(nil, raw); err != nil {
+		return nil, err
+	}
+
+	out := make([]uint16, count)
+
+	for i := 0; i < count; i++ {
+
+		data := raw[i*3 : i*3+2]
+		crc := raw[i*3+2]
+
+		if sgp41CRC8(data) != crc {
+			return nil, fmt.Errorf("SGP41 CRC error")
+		}
+
+		out[i] = binary.BigEndian.Uint16(data)
+	}
+
+	return out, nil
+}
+
+func sgp41HumidityTemperatureArgs(temp float64, humidity float64) []byte {
+
+	rhTicks := uint16(humidity * 65535 / 100)
+
+	tempTicks := uint16(
+		(temp + 45) * 65535 / 175,
+	)
+
+	return []byte{
+		byte(rhTicks >> 8),
+		byte(rhTicks),
+		sgp41CRC8([]byte{
+			byte(rhTicks >> 8),
+			byte(rhTicks),
+		}),
+
+		byte(tempTicks >> 8),
+		byte(tempTicks),
+		sgp41CRC8([]byte{
+			byte(tempTicks >> 8),
+			byte(tempTicks),
+		}),
+	}
+}
+
+var temp = 25.0
+var hum = 50.0
+
+func GetSGP41Reader(ctx context.Context) (
+	func() (SGP41Data, error),
+	error,
+) {
+
+	log.Println("Init SGP41")
+
+	if !CNF.Sgp41Enabled {
+		return nil, fmt.Errorf("SGP41 disabled")
+	}
+
+	if _, err := host.Init(); err != nil {
+		return nil, err
+	}
+
+	busName := CNF.Sgp41I2CBus
+
+	if busName == "" {
+		busName = "/dev/i2c-1"
+	}
+
+	bus, err := i2creg.Open(busName)
+
+	if err != nil {
+		return nil, err
+	}
+
+	context.AfterFunc(ctx, func() {
+		bus.Close()
+	})
+
+	dev := &i2c.Dev{
+		Bus:  bus,
+		Addr: sgp41Addr,
+	}
+
+	// conditioning phase
+
+	seconds := CNF.Sgp41ConditioningSecond
+
+	if seconds <= 0 {
+		seconds = 10
+	}
+
+	log.Printf("SGP41 conditioning %d seconds", seconds)
+
+	for i := 0; i < seconds; i++ {
+
+		if err := sgp41WriteCommand(
+			dev,
+			sgp41CmdConditioning,
+			sgp41HumidityTemperatureArgs(temp, hum),
+		); err != nil {
+			return nil, err
+		}
+
+		time.Sleep(time.Second)
+
+		_, err := sgp41ReadWords(dev, 1)
+
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var (
+		mu      sync.RWMutex
+		last    SGP41Data
+		lastErr error = fmt.Errorf("SGP41 no data")
+	)
+
+	go func() {
+
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+
+		for {
+
+			select {
+
+			case <-ctx.Done():
+				return
+
+			case <-ticker.C:
+
+				err := sgp41WriteCommand(
+					dev,
+					sgp41CmdMeasureRaw,
+					sgp41HumidityTemperatureArgs(temp, hum),
+				)
+
+				if err != nil {
+					mu.Lock()
+					lastErr = err
+					mu.Unlock()
+					continue
+				}
+
+				time.Sleep(50 * time.Millisecond)
+
+				values, err := sgp41ReadWords(dev, 2)
+
+				if err != nil {
+					mu.Lock()
+					lastErr = err
+					mu.Unlock()
+					continue
+				}
+
+				mu.Lock()
+
+				last = SGP41Data{
+					SRAWVOC: values[0],
+					SRAWNOx: values[1],
+				}
+
+				lastErr = nil
+
+				mu.Unlock()
+
+			}
+		}
+
+	}()
+
+	return func() (SGP41Data, error) {
+
+		mu.RLock()
+		defer mu.RUnlock()
+
+		return last, lastErr
+	}, nil
 }
 
 func SubmitToGoogleFormJSONOnly(ctx context.Context, jsonStr string) error {
