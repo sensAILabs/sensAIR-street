@@ -37,11 +37,23 @@ CREATE TABLE IF NOT EXISTS readings (
     dht_temperature REAL,                        -- degrees Celsius       (float32)
 
     -- ── PMS7003 / PMS5003 (particulate matter) ────────────────────────────
-    -- json: pm.PM1_0_ATM, pm.PM2_5_ATM, pm.PM10_0_ATM
     -- ATM = atmospheric concentrations in µg/m³; null when sensor errored
-    pm1_0           SMALLINT,                    -- PM1.0  µg/m³  (uint16)
-    pm2_5           SMALLINT,                    -- PM2.5  µg/m³  (uint16)
-    pm10            SMALLINT,                    -- PM10   µg/m³  (uint16)
+    pm1_0_atm       SMALLINT,                    -- PM1.0 Atmospheric µg/m³ (uint16)
+    pm2_5_atm       SMALLINT,                    -- PM2.5 Atmospheric µg/m³ (uint16)
+    pm10_0_atm      SMALLINT,                    -- PM10 Atmospheric µg/m³  (uint16)
+
+    -- CF=1 standard particulate matter concentrations
+    pm1_0_std       SMALLINT,                    -- PM1.0 Standard µg/m³    (uint16)
+    pm2_5_std       SMALLINT,                    -- PM2.5 Standard µg/m³    (uint16)
+    pm10_0_std      SMALLINT,                    -- PM10 Standard µg/m³     (uint16)
+
+    -- Particle counts per 0.1 Litres of air
+    pm_count_0_3um  SMALLINT,                    -- Count ≥ 0.3µm           (uint16)
+    pm_count_0_5um  SMALLINT,                    -- Count ≥ 0.5µm           (uint16)
+    pm_count_1_0um  SMALLINT,                    -- Count ≥ 1.0µm           (uint16)
+    pm_count_2_5um  SMALLINT,                    -- Count ≥ 2.5µm           (uint16)
+    pm_count_5_0um  SMALLINT,                    -- Count ≥ 5.0µm           (uint16)
+    pm_count_10_0um SMALLINT,                    -- Count ≥ 10.0µm          (uint16)
 
     -- ── GPS fix ───────────────────────────────────────────────────────────
     -- json: gps.Latitude, gps.Longitude, gps.AltitudeM, gps.Satellites,
@@ -86,10 +98,11 @@ CREATE TABLE IF NOT EXISTS readings (
     -- null / empty array when everything was healthy
     errors          JSONB,
     co2ppm          DOUBLE PRECISION,
-    voc_raw integer,
-    nox_raw integer
+    voc_raw         INTEGER,
+    nox_raw         INTEGER
 
 );
+
 
 -- ── Hypertable (monthly chunks) ───────────────────────────────────────────
 SELECT create_hypertable(

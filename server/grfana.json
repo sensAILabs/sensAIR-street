@@ -140,7 +140,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT latitude, longitude, device_id, dht_temperature, pm2_5 , fix_quality , public_ip FROM readings \nWHERE device_id IN ($device_id) AND latitude IS NOT NULL AND longitude IS NOT NULL AND (device_id, time) IN (  SELECT device_id, MAX(time) FROM readings   WHERE device_id IN ($device_id) GROUP BY device_id)",
+          "rawSql": "SELECT latitude, longitude, device_id, dht_temperature, pm2_5_std , fix_quality , public_ip FROM readings \nWHERE device_id IN ($device_id) AND latitude IS NOT NULL AND longitude IS NOT NULL AND (device_id, time) IN (  SELECT device_id, MAX(time) FROM readings   WHERE device_id IN ($device_id) GROUP BY device_id)",
           "refId": "A",
           "sql": {
             "columns": [],
@@ -685,7 +685,8 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT pm2_5 FROM readings WHERE device_id IN ($device_id) ORDER BY time DESC LIMIT 1",
+          "rawQuery": true,
+          "rawSql": "SELECT pm2_5_std FROM readings WHERE device_id IN ($device_id) ORDER BY time DESC LIMIT 1",
           "refId": "A",
           "sql": {
             "columns": [],
@@ -766,7 +767,8 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT pm10 FROM readings WHERE device_id IN ($device_id) ORDER BY time DESC LIMIT 1",
+          "rawQuery": true,
+          "rawSql": "SELECT pm10_0_std FROM readings WHERE device_id IN ($device_id) ORDER BY time DESC LIMIT 1",
           "refId": "A",
           "sql": {
             "columns": [],
@@ -1124,7 +1126,8 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT time, pm1_0 FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
+          "rawQuery": true,
+          "rawSql": "SELECT time, pm10_0_std FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
           "refId": "A",
           "sql": {
             "columns": [],
@@ -1139,7 +1142,8 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT time, pm2_5 FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
+          "rawQuery": true,
+          "rawSql": "SELECT time, pm2_5_std FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
           "refId": "B",
           "sql": {
             "columns": [],
@@ -1154,7 +1158,8 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT time, pm10  FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
+          "rawQuery": true,
+          "rawSql": "SELECT time, pm1_0_std  FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
           "refId": "C",
           "sql": {
             "columns": [],
@@ -1239,7 +1244,8 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT pm2_5 FROM readings WHERE device_id IN ($device_id) ORDER BY time DESC LIMIT 1",
+          "rawQuery": true,
+          "rawSql": "SELECT pm2_5_std FROM readings WHERE device_id IN ($device_id) ORDER BY time DESC LIMIT 1",
           "refId": "A",
           "sql": {
             "columns": [],
@@ -1320,7 +1326,8 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT pm10 FROM readings WHERE device_id IN ($device_id) ORDER BY time DESC LIMIT 1",
+          "rawQuery": true,
+          "rawSql": "SELECT pm10_0_std FROM readings WHERE device_id IN ($device_id) ORDER BY time DESC LIMIT 1",
           "refId": "A",
           "sql": {
             "columns": [],
@@ -1385,7 +1392,7 @@
               }
             ]
           },
-          "unit": "ppm"
+          "unit": "µg/m³"
         },
         "overrides": []
       },
@@ -1394,6 +1401,292 @@
         "w": 16,
         "x": 0,
         "y": 21
+      },
+      "id": 67,
+      "options": {
+        "legend": {
+          "calcs": [
+            "last",
+            "max",
+            "min"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "11.3.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "efqqh71vm4dmoa"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT time, pm10_0_atm FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
+          "refId": "A",
+          "sql": {
+            "columns": [],
+            "groupBy": [],
+            "limit": 500
+          }
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "efqqh71vm4dmoa"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT time, pm2_5_atm FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
+          "refId": "B",
+          "sql": {
+            "columns": [],
+            "groupBy": [],
+            "limit": 500
+          }
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "efqqh71vm4dmoa"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT time, pm1_0_atm  FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
+          "refId": "C",
+          "sql": {
+            "columns": [],
+            "groupBy": [],
+            "limit": 500
+          }
+        }
+      ],
+      "title": "Particulate Matter (PM1.0 / PM2.5 / PM10) ATM",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "efqqh71vm4dmoa"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "max": 200,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 4,
+        "x": 16,
+        "y": 21
+      },
+      "id": 68,
+      "options": {
+        "minVizHeight": 75,
+        "minVizWidth": 75,
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true,
+        "sizing": "auto"
+      },
+      "pluginVersion": "11.3.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "efqqh71vm4dmoa"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT pm_count_0_5um FROM readings WHERE device_id IN ($device_id) ORDER BY time DESC LIMIT 1",
+          "refId": "A",
+          "sql": {
+            "columns": [],
+            "groupBy": [],
+            "limit": 500
+          }
+        }
+      ],
+      "title": "pm_count_0_5um",
+      "type": "gauge"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "efqqh71vm4dmoa"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "max": 300,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 54
+              },
+              {
+                "color": "orange",
+                "value": 154
+              },
+              {
+                "color": "red",
+                "value": 254
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 4,
+        "x": 20,
+        "y": 21
+      },
+      "id": 69,
+      "options": {
+        "minVizHeight": 75,
+        "minVizWidth": 75,
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true,
+        "sizing": "auto"
+      },
+      "pluginVersion": "11.3.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "efqqh71vm4dmoa"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT pm_count_1_0um FROM readings WHERE device_id IN ($device_id) ORDER BY time DESC LIMIT 1",
+          "refId": "A",
+          "sql": {
+            "columns": [],
+            "groupBy": [],
+            "limit": 500
+          }
+        }
+      ],
+      "title": "pm_count_1_0um",
+      "type": "gauge"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "efqqh71vm4dmoa"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 8,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ppm"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 29
       },
       "id": 63,
       "options": {
@@ -1456,19 +1749,19 @@
               },
               {
                 "color": "yellow",
-                "value": 12
+                "value": 700
               },
               {
                 "color": "orange",
-                "value": 35
+                "value": 1000
               },
               {
                 "color": "red",
-                "value": 55
+                "value": 1500
               },
               {
                 "color": "dark-red",
-                "value": 150
+                "value": 1700
               }
             ]
           },
@@ -1480,7 +1773,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 21
+        "y": 29
       },
       "id": 64,
       "options": {
@@ -1598,7 +1891,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 29
+        "y": 37
       },
       "id": 34,
       "options": {
@@ -1714,7 +2007,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 29
+        "y": 37
       },
       "id": 35,
       "options": {
@@ -1742,7 +2035,8 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT time, pm1_0 FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
+          "rawQuery": true,
+          "rawSql": "SELECT time, pm1_0_std FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time",
           "refId": "A",
           "sql": {
             "columns": [],
@@ -1760,7 +2054,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 37
+        "y": 45
       },
       "id": 40,
       "panels": [],
@@ -1828,7 +2122,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 38
+        "y": 46
       },
       "id": 41,
       "options": {
@@ -1946,7 +2240,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 38
+        "y": 46
       },
       "id": 42,
       "options": {
@@ -2029,7 +2323,7 @@
         "h": 3,
         "w": 4,
         "x": 0,
-        "y": 45
+        "y": 53
       },
       "id": 43,
       "options": {
@@ -2098,7 +2392,7 @@
         "h": 3,
         "w": 4,
         "x": 4,
-        "y": 45
+        "y": 53
       },
       "id": 44,
       "options": {
@@ -2167,7 +2461,7 @@
         "h": 3,
         "w": 4,
         "x": 8,
-        "y": 45
+        "y": 53
       },
       "id": 45,
       "options": {
@@ -2236,7 +2530,7 @@
         "h": 3,
         "w": 4,
         "x": 12,
-        "y": 45
+        "y": 53
       },
       "id": 46,
       "options": {
@@ -2308,7 +2602,7 @@
         "h": 3,
         "w": 4,
         "x": 16,
-        "y": 45
+        "y": 53
       },
       "id": 47,
       "options": {
@@ -2377,7 +2671,7 @@
         "h": 3,
         "w": 4,
         "x": 20,
-        "y": 45
+        "y": 53
       },
       "id": 48,
       "options": {
@@ -2424,7 +2718,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 48
+        "y": 56
       },
       "id": 50,
       "panels": [],
@@ -2509,7 +2803,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 49
+        "y": 57
       },
       "id": 51,
       "options": {
@@ -2625,7 +2919,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 49
+        "y": 57
       },
       "id": 52,
       "options": {
@@ -2756,7 +3050,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 57
+        "y": 65
       },
       "id": 53,
       "options": {
@@ -2887,7 +3181,7 @@
         "h": 7,
         "w": 8,
         "x": 12,
-        "y": 57
+        "y": 65
       },
       "id": 54,
       "options": {
@@ -2965,7 +3259,7 @@
         "h": 7,
         "w": 4,
         "x": 20,
-        "y": 57
+        "y": 65
       },
       "id": 55,
       "options": {
@@ -3010,7 +3304,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 64
+        "y": 72
       },
       "id": 60,
       "panels": [],
@@ -3048,7 +3342,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 65
+        "y": 73
       },
       "id": 61,
       "options": {
@@ -3078,7 +3372,8 @@
           },
           "editorMode": "code",
           "format": "table",
-          "rawSql": "SELECT time, device_id, dht_temperature, dht_humidity, pm1_0, pm2_5, pm10, latitude, longitude, altitude_m, satellites, has_fix, cpu_pct, cpu_temp_c, mem_used_mb, local_ip, errors FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time DESC LIMIT 100",
+          "rawQuery": true,
+          "rawSql": "SELECT * FROM readings WHERE $__timeFilter(time) AND device_id IN ($device_id) ORDER BY time DESC LIMIT 100",
           "refId": "A",
           "sql": {
             "columns": [],
@@ -3103,10 +3398,10 @@
       {
         "current": {
           "text": [
-            "All"
+            "rpi-001"
           ],
           "value": [
-            "$__all"
+            "rpi-001"
           ]
         },
         "datasource": {
@@ -3127,13 +3422,13 @@
     ]
   },
   "time": {
-    "from": "now-6h",
+    "from": "now-15m",
     "to": "now"
   },
   "timepicker": {},
   "timezone": "browser",
   "title": "IoT Device Telemetry",
   "uid": "dfqqijkyqusxsa",
-  "version": 17,
+  "version": 21,
   "weekStart": ""
 }
