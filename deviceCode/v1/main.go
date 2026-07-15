@@ -504,9 +504,23 @@ func GetTemperatureHumidityReader(ctx context.Context) (res func() (HumidityTemp
 /* ------------------- PMS7003 ------------------- */
 
 type PMSATMData struct {
+	// Standard Particulate Matter (CF=1, μg/m³)
+	PM1_0_Std  uint16
+	PM2_5_Std  uint16
+	PM10_0_Std uint16
+
+	// Atmospheric Environment (μg/m³)
 	PM1_0_ATM  uint16
 	PM2_5_ATM  uint16
 	PM10_0_ATM uint16
+
+	// Particle Counts (per 0.1 Litres of air)
+	Count0_3um  uint16
+	Count0_5um  uint16
+	Count1_0um  uint16
+	Count2_5um  uint16
+	Count5_0um  uint16
+	Count10_0um uint16
 }
 
 func GetPMS5003Reader(ctx context.Context) (
@@ -555,8 +569,6 @@ func GetPMS5003Reader(ctx context.Context) (
 				return
 			}
 
-			// NO time.Sleep here — port.Read blocks until data arrives
-
 			// find header 0x42
 			if _, err := port.Read(buf); err != nil {
 				setErr(err)
@@ -586,7 +598,7 @@ func GetPMS5003Reader(ctx context.Context) (
 			frame[1] = 0x4D
 			copy(frame[2:], rest)
 
-			// checksum
+			// Checksum calculation (Sum of bytes 0 to 29)
 			var sum uint32
 			for i := 0; i < 30; i++ {
 				sum += uint32(frame[i])
@@ -595,13 +607,28 @@ func GetPMS5003Reader(ctx context.Context) (
 				continue // bad frame, keep scanning
 			}
 
-			pm1 := binary.BigEndian.Uint16(frame[10:12])
-			pm25 := binary.BigEndian.Uint16(frame[12:14])
-			pm10 := binary.BigEndian.Uint16(frame[14:16])
-
 			mu.Lock()
-			latest = PMSATMData{PM1_0_ATM: pm1, PM2_5_ATM: pm25, PM10_0_ATM: pm10}
+			latest = PMSATMData{
+				// Standard particulate matter
+				PM1_0_Std:  binary.BigEndian.Uint16(frame[4:6]),
+				PM2_5_Std:  binary.BigEndian.Uint16(frame[6:8]),
+				PM10_0_Std: binary.BigEndian.Uint16(frame[8:10]),
+
+				// Atmospheric environment
+				PM1_0_ATM:  binary.BigEndian.Uint16(frame[10:12]),
+				PM2_5_ATM:  binary.BigEndian.Uint16(frame[12:14]),
+				PM10_0_ATM: binary.BigEndian.Uint16(frame[14:16]),
+
+				// Particle counts
+				Count0_3um:  binary.BigEndian.Uint16(frame[16:18]),
+				Count0_5um:  binary.BigEndian.Uint16(frame[18:20]),
+				Count1_0um:  binary.BigEndian.Uint16(frame[20:22]),
+				Count2_5um:  binary.BigEndian.Uint16(frame[22:24]),
+				Count5_0um:  binary.BigEndian.Uint16(frame[24:26]),
+				Count10_0um: binary.BigEndian.Uint16(frame[26:28]),
+			}
 			lastError = nil
+			fmt.Println("New success read from PMS")
 			mu.Unlock()
 		}
 	}()
@@ -613,8 +640,6 @@ func GetPMS5003Reader(ctx context.Context) (
 
 		return latest, lastError
 	}
-
-	// --- CLEANUP ---
 
 	return reader, nil
 }
